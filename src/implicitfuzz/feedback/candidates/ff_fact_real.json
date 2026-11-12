@@ -1,0 +1,11 @@
+{
+  "candidate_id": "ff_fact_real",
+  "candidate_origin": "fact_planned",
+  "static_confidence": "high",
+  "target_function": "io_file_get_fixed",
+  "field_ref": "io_ring_ctx.nr_user_files",
+  "relation": "fd < nr_user_files",
+  "operation": "READ",
+  "signal_function": "io_read",
+  "note": "Semantic-only candidate: template and merged facts derive writer, control path, and assembly details."
+}

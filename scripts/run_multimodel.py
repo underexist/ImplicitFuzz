@@ -32,14 +32,20 @@ def _load_runs(runs_root, model):
             for f in sorted(os.listdir(mdir)) if f.endswith(".json")}
 
 
-def score_stage(runs_root, labels_dir, models, negatives, conn, extra_runs=None):
+def score_stage(runs_root, labels_dir, models, negatives, conn, extra_runs=None,
+                bundles_dir="pilot/bundles"):
     labels = {f[:-5]: json.load(open(os.path.join(labels_dir, f)))
               for f in os.listdir(labels_dir) if f.endswith(".json")}
     runs_by_model = {m: _load_runs(runs_root, m) for m in models}
     if extra_runs:
         runs_by_model.update(extra_runs)
+    bundles = {
+        f[:-5]: json.load(open(os.path.join(bundles_dir, f)))
+        for f in os.listdir(bundles_dir) if f.endswith(".json")
+    } if os.path.isdir(bundles_dir) else {}
     positives = [g for g in labels if g not in negatives]
-    scored = {m: {g: score_run(runs.get(g, {"terms": []}), labels[g], conn)
+    scored = {m: {g: score_run(runs.get(g, {"terms": []}), labels[g], conn,
+                               bundle=bundles.get(g))
                   for g in labels}
               for m, runs in runs_by_model.items()}
     return {
@@ -66,6 +72,7 @@ def main():
                    default=["neg_writer_omitted", "neg_thin_slice", "neg_adversarial"])
     s.add_argument("--baseline-runs-formal", default="pilot/runs_formal")
     s.add_argument("--out", default="pilot/runs_multimodel/summary.json")
+    s.add_argument("--bundles-dir", default="pilot/bundles")
     a = ap.parse_args()
     if a.cmd == "judge":
         st = judge_stage(a.bundles_dir, a.models, a.out_root)
@@ -78,8 +85,9 @@ def main():
                 f[:-5]: json.load(open(os.path.join(a.baseline_runs_formal, f)))
                 for f in os.listdir(a.baseline_runs_formal) if f.endswith(".json")}}
         summary = score_stage(a.runs_root, a.labels_dir,
-                              a.models + (["claude-opus-baseline"] if extra else []),
-                              a.negatives, conn, extra_runs=extra)
+                              a.models,
+                              a.negatives, conn, extra_runs=extra,
+                              bundles_dir=a.bundles_dir)
         os.makedirs(os.path.dirname(a.out), exist_ok=True)
         json.dump(summary, open(a.out, "w"), indent=2)
         print(json.dumps(summary["per_model"], indent=2))

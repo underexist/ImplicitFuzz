@@ -140,10 +140,47 @@ Derived edge kinds:
 | `extraction/scripts/query_phase1_db.py` | Read-only SQLite evidence queries | No (requires `/tmp/phase1_facts.db`) |
 | `extraction/scripts/build_evidence_graph_smoke.py` | Phase 2A evidence graph seeds | No (requires `/tmp/phase1_facts.db`, creates it if missing) |
 | `extraction/scripts/build_reverse_lookup_smoke.py` | gate→prior-write cross-TU reverse lookup (`gate_prior_write_candidate`) | No (requires multi-TU facts JSONL, e.g. rsrc + rw) |
+| `extraction/scripts/run_reverse_lookup_smoke.sh` | Extract real `rsrc.c` + `rw.c` facts and run cross-TU reverse lookup | No (requires two TU bitcode files) |
 | `extraction/scripts/run_golden_test.sh` | Tiny userland case (`testdata/input.c`) | Yes (compiles `.bc`) |
 | `extraction/scripts/run_kernel_case1.sh` | Kernel `io_uring/timeout.c` smoke | No (requires prebuilt `.bc`) |
 | `extraction/scripts/run_kernel_case2.sh` | Kernel `io_uring/cancel.c` struct GEP | No (requires prebuilt `.bc`) |
 | `extraction/scripts/run_kernel_case3.sh` | Kernel `io_uring/kbuf.c` primitive alloc/free | No (requires prebuilt `.bc`) |
+
+## Real `rsrc.c` + `rw.c` reverse-lookup smoke
+
+This is the reproducible acceptance path for the cross-TU gate→prior-write
+join. It extracts the two real TUs, merges their facts, derives gate seeds, and
+requires at least one `gate_prior_write_candidate` whose writer TU differs from
+the TU containing the gate.
+
+Prerequisites on the server:
+
+```text
+/tmp/io_uring_rsrc.bc
+/tmp/io_uring_rw.bc
+```
+
+Run with defaults:
+
+```bash
+extraction/scripts/run_reverse_lookup_smoke.sh
+```
+
+Or provide explicit bitcode and output paths:
+
+```bash
+extraction/scripts/run_reverse_lookup_smoke.sh \
+  --rsrc-bc /tmp/io_uring_rsrc.bc \
+  --rw-bc /tmp/io_uring_rw.bc \
+  --db /tmp/reverse_lookup_smoke.db
+```
+
+Expected tail:
+
+```text
+CROSS-TU ... write ...@io_uring_rsrc.pre.bc ... gated-in io_uring_rw.pre.bc
+reverse-lookup smoke OK: /tmp/reverse_lookup_smoke.db
+```
 
 ## 1. Tiny Golden (userland)
 

@@ -357,12 +357,23 @@ static std::string nodeBindingJson(const NodeBinding& binding)
     return oss.str();
 }
 
+static std::string moduleBaseName(const Module& mod)
+{
+    return std::filesystem::path(mod.getModuleIdentifier()).filename().string();
+}
+
 static std::string instructionId(const Function& func, const Instruction& inst,
                                  uint64_t ordinal)
 {
+    // Stable across runs and unique across TUs: module basename + function +
+    // walk ordinal. The old form appended reinterpret_cast<uintptr_t>(&inst),
+    // which changed every process invocation; dropping it without a module
+    // prefix then collided for the same inline helper emitted in multiple TUs
+    // (e.g. get_uid from refcount.h).
+    (void)inst;
     std::ostringstream oss;
-    oss << func.getName().str() << "#" << ordinal << "#"
-        << reinterpret_cast<uintptr_t>(&inst);
+    oss << moduleBaseName(*func.getParent()) << "#" << func.getName().str()
+        << "#" << ordinal;
     return oss.str();
 }
 
@@ -740,10 +751,38 @@ struct BaseObjectInfo
     std::string value = "minimal_stub";
 };
 
+static uint64_t instructionOrdinalInFunction(const Function& func,
+                                                   const Instruction& target)
+{
+    uint64_t ordinal = 0;
+    for (const BasicBlock& bb : func)
+    {
+        for (const Instruction& inst : bb)
+        {
+            ++ordinal;
+            if (&inst == &target)
+                return ordinal;
+        }
+    }
+    return 0;
+}
+
 static std::string addrBasedObjectId(const Function& func, const Value* value)
 {
+    // Stable across runs and unique across TUs. Prefer the defining
+    // instruction's walk ordinal; fall back to a named value otherwise.
     std::ostringstream oss;
-    oss << func.getName().str() << "#addr" << reinterpret_cast<uintptr_t>(value);
+    oss << moduleBaseName(*func.getParent()) << "#" << func.getName().str();
+    if (const auto* inst = SVFUtil::dyn_cast<Instruction>(value))
+    {
+        oss << "#ord" << instructionOrdinalInFunction(func, *inst);
+        return oss.str();
+    }
+    oss << "#val";
+    if (value && value->hasName())
+        oss << value->getName().str();
+    else
+        oss << "anon";
     return oss.str();
 }
 
@@ -971,7 +1010,12 @@ class DwarfStructIndex
 public:
     void indexModule(const Module& mod)
     {
-        byName_.clear();
+        // Multi-module runs must accumulate types. The previous clear() left
+        // only the last module's DWARF structs in the index, so a byte-offset
+        // + member-name fallback (e.g. field "resv") could uniquely match the
+        // wrong type from a later TU (blk_zone instead of io_uring_params).
+        // First write wins so the primary TU, indexed first, keeps ownership
+        // of a shared struct name.
         DebugInfoFinder finder;
         finder.processModule(mod);
         for (DIType* diType : finder.types())
@@ -983,7 +1027,9 @@ public:
             if (tag != dwarf::DW_TAG_structure_type && tag != dwarf::DW_TAG_class_type)
                 continue;
             const std::string name = composite->getName().str();
-            if (!name.empty())
+            if (name.empty())
+                continue;
+            if (byName_.find(name) == byName_.end())
                 byName_[name] = composite;
         }
     }
@@ -1178,6 +1224,19 @@ static std::optional<std::string> sourceLineText(const Instruction& inst)
 
     std::string file = dl->getFilename().str();
     std::string dir = dl->getDirectory().str();
+    // Kernel LLVM IR can leave the location's filename/ directory relative or
+    // empty while the lexical scope still points at the complete DIFile.
+    // Prefer that scope file for source-backed numeric GEP recovery.
+    if (const auto* scope = dyn_cast_or_null<DILocalScope>(dl->getScope()))
+    {
+        if (const DIFile* scopeFile = scope->getFile())
+        {
+            if (!scopeFile->getFilename().empty())
+                file = scopeFile->getFilename().str();
+            if (!scopeFile->getDirectory().empty())
+                dir = scopeFile->getDirectory().str();
+        }
+    }
     if (!dir.empty() && !file.empty() && file.front() != '/')
         file = dir + "/" + file;
     if (file.empty())
@@ -1215,6 +1274,18 @@ static std::optional<std::string> extractArrowBaseVar(const Instruction& inst)
     return m[1].str();
 }
 
+static std::optional<std::string> extractSourceMemberName(const Instruction& inst)
+{
+    const std::optional<std::string> lineText = sourceLineText(inst);
+    if (!lineText.has_value())
+        return std::nullopt;
+    static const std::regex kMember(R"((->|\.)\s*([A-Za-z_][A-Za-z0-9_]*))");
+    std::smatch m;
+    if (!std::regex_search(*lineText, m, kMember) || m.size() < 3)
+        return std::nullopt;
+    return m[2].str();
+}
+
 static std::optional<std::pair<const DICompositeType*, std::string>>
 resolveCompositeFromLocalContext(const Instruction& inst)
 {
@@ -1250,38 +1321,81 @@ resolveCompositeFromLocalContext(const Instruction& inst)
     return std::make_pair(uniqueComposite, *baseVar);
 }
 
-static std::optional<DwarfMemberInfo> dwarfMemberInfoByByteOffset(
-    const DICompositeType* composite, uint64_t byteOffset)
+static std::vector<const DICompositeType*> localCompositeTypes(const Instruction& inst)
+{
+    const DILocalScope* scope = nullptr;
+    if (const DebugLoc& dl = inst.getDebugLoc())
+        scope = dyn_cast_or_null<DILocalScope>(dl->getScope());
+    if (!scope)
+        return {};
+    const DISubprogram* subprogram = scope->getSubprogram();
+    if (!subprogram)
+        return {};
+
+    std::vector<const DICompositeType*> composites;
+    for (Metadata* md : subprogram->getRetainedNodes())
+    {
+        const auto* local = dyn_cast_or_null<DILocalVariable>(md);
+        if (!local)
+            continue;
+        const DICompositeType* composite = pointeeCompositeType(local->getType());
+        if (!composite)
+            continue;
+        if (std::find(composites.begin(), composites.end(), composite) == composites.end())
+            composites.push_back(composite);
+    }
+    return composites;
+}
+
+static void collectDwarfMembersByByteOffset(
+    const DICompositeType* composite, uint64_t targetByteOffset,
+    uint64_t baseByteOffset, std::vector<DwarfMemberInfo>& matches)
 {
     if (!composite)
-        return std::nullopt;
+        return;
 
-    std::optional<DwarfMemberInfo> unique;
     for (Metadata* element : composite->getElements())
     {
         const auto* member = dyn_cast_or_null<DIDerivedType>(element);
         if (!member || member->getTag() != dwarf::DW_TAG_member)
             continue;
-        if ((member->getOffsetInBits() / 8) != byteOffset)
-            continue;
-
-        DwarfMemberInfo info;
-        info.name = member->getName().str();
-        info.sourceType = renderDwarfTypeNameKeepTypedef(member->getBaseType());
-        if (!unique.has_value())
+        const uint64_t byteOffset =
+            baseByteOffset + member->getOffsetInBits() / 8;
+        const std::string memberName = member->getName().str();
+        const DIType* stripped = stripDwarfQualifiers(member->getBaseType());
+        const auto* nested = dyn_cast_or_null<DICompositeType>(stripped);
+        const bool nestedAggregate =
+            nested && (nested->getTag() == dwarf::DW_TAG_structure_type
+                       || nested->getTag() == dwarf::DW_TAG_union_type);
+        if (memberName.empty())
         {
-            unique = std::move(info);
+            if (nestedAggregate)
+                collectDwarfMembersByByteOffset(nested, targetByteOffset,
+                                                byteOffset, matches);
         }
-        else
+        else if (byteOffset == targetByteOffset)
         {
-            return std::nullopt;
+            DwarfMemberInfo info;
+            info.name = memberName;
+            info.sourceType = renderDwarfTypeNameKeepTypedef(member->getBaseType());
+            matches.push_back(std::move(info));
         }
     }
-    return unique;
+}
+
+static std::optional<DwarfMemberInfo> dwarfMemberInfoByByteOffset(
+    const DICompositeType* composite, uint64_t byteOffset)
+{
+    std::vector<DwarfMemberInfo> matches;
+    collectDwarfMembersByByteOffset(composite, byteOffset, 0, matches);
+    if (matches.size() != 1)
+        return std::nullopt;
+    return matches.front();
 }
 
 static bool resolveByteOffsetGepSymbolic(const GEPOperator* gep,
                                          const Instruction& inst,
+                                         const DwarfStructIndex& dwarfIndex,
                                          const std::vector<long long>& numeric,
                                          std::vector<std::string>& symbolic,
                                          std::string& rootStructName,
@@ -1294,16 +1408,72 @@ static bool resolveByteOffsetGepSymbolic(const GEPOperator* gep,
     if (!srcElemTy || !srcElemTy->isIntegerTy(8))
         return false;
 
+    const uint64_t byteOffset = static_cast<uint64_t>(numeric.front());
     const std::optional<std::pair<const DICompositeType*, std::string>> context =
         resolveCompositeFromLocalContext(inst);
-    if (!context.has_value())
-        return false;
-    const DICompositeType* composite = context->first;
 
-    const uint64_t byteOffset = static_cast<uint64_t>(numeric.front());
-    const std::optional<DwarfMemberInfo> member =
-        dwarfMemberInfoByByteOffset(composite, byteOffset);
-    if (!member.has_value() || member->name.empty())
+    const DICompositeType* composite = nullptr;
+    std::optional<DwarfMemberInfo> member;
+    if (context.has_value())
+    {
+        composite = context->first;
+        member = dwarfMemberInfoByByteOffset(composite, byteOffset);
+    }
+
+    if (!member.has_value())
+    {
+        // Source debug locations often retain the C member name even when the
+        // local variable type was optimized out. Use that name plus the exact
+        // DWARF byte offset as a second, globally unique lookup key.
+        const std::optional<std::string> memberHint = extractSourceMemberName(inst);
+        if (memberHint.has_value())
+        {
+            std::vector<std::pair<const DICompositeType*, DwarfMemberInfo>> matches;
+            for (const auto& entry : dwarfIndex.structs())
+            {
+                const DICompositeType* candidate = entry.second;
+                const std::optional<DwarfMemberInfo> candidateMember =
+                    dwarfMemberInfoByByteOffset(candidate, byteOffset);
+                if (candidateMember.has_value() && candidateMember->name == *memberHint)
+                    matches.emplace_back(candidate, *candidateMember);
+            }
+            if (matches.size() == 1)
+            {
+                composite = matches.front().first;
+                member = matches.front().second;
+            }
+        }
+    }
+
+    if (!member.has_value())
+    {
+        // Optimized kernel IR can put the byte-offset GEP on a synthetic line
+        // where the source text no longer contains `ctx->member`. Recover the
+        // type from retained local variables, but accept it only when exactly
+        // one struct/member pair matches this offset.
+        std::vector<std::pair<const DICompositeType*, DwarfMemberInfo>> matches;
+        for (const DICompositeType* candidate : localCompositeTypes(inst))
+        {
+            const std::optional<DwarfMemberInfo> candidateMember =
+                dwarfMemberInfoByByteOffset(candidate, byteOffset);
+            if (!candidateMember.has_value() || candidateMember->name.empty())
+                continue;
+            const bool duplicate = std::any_of(
+                matches.begin(), matches.end(),
+                [&](const auto& existing) {
+                    return existing.first->getName() == candidate->getName()
+                        && existing.second.name == candidateMember->name;
+                });
+            if (!duplicate)
+                matches.emplace_back(candidate, *candidateMember);
+        }
+        if (matches.size() != 1)
+            return false;
+        composite = matches.front().first;
+        member = matches.front().second;
+    }
+
+    if (!composite || !member.has_value() || member->name.empty())
         return false;
 
     rootStructName = composite->getName().str();
@@ -1598,7 +1768,7 @@ static AccessPathInfo buildAccessPathInfo(const Value* ptr,
         if (!info.numeric.empty())
             info.numericKind = "gep_offsets";
     }
-    else if (resolveByteOffsetGepSymbolic(gep, inst, info.numeric, symbolic,
+    else if (resolveByteOffsetGepSymbolic(gep, inst, dwarfIndex, info.numeric, symbolic,
                                           rootStructName, leafFieldType,
                                           leafFieldIrType))
     {
@@ -2228,7 +2398,10 @@ int main(int argc, char** argv)
     uint64_t branchFactCount = 0;
 
     for (Module& mod : llvmMS->getLLVMModules())
+    {
+        runMeta.bcUnit = moduleBaseName(mod);
         scanDispatchTables(out, runMeta, mod, dwarfIndex, entryFactCount);
+    }
     factCount += entryFactCount;
 
     uint64_t structLayoutFactCount = 0;
@@ -2247,6 +2420,7 @@ int main(int argc, char** argv)
 
     for (Module& mod : llvmMS->getLLVMModules())
     {
+        runMeta.bcUnit = moduleBaseName(mod);
         for (Function& func : mod)
         {
             if (func.isDeclaration())

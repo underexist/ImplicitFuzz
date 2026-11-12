@@ -20,7 +20,7 @@ PREDICATE_SCHEMA_VERSION = "1.0"  # pilot predicate_schema.json carries no versi
 # field_relation, template_family); value = execution metadata.
 EXECUTABLE_GATES = {
     ("READ", "io_file_get_fixed", "fd < nr_user_files", "fixed_file"):
-        {"signal_function": "io_read"},
+        {"signal_function": "io_issue_sqe"},
     ("READ_FIXED", "io_prep_rw", "buf_index < nr_user_bufs", "fixed_buffer"):
         {"signal_function": "io_prep_rw"},
 }

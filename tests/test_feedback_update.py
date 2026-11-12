@@ -1,4 +1,9 @@
-from implicitfuzz.feedback.update import classify_outcome, update_confidence, rerank
+from implicitfuzz.feedback.update import (
+    classify_execution,
+    classify_outcome,
+    rerank,
+    update_confidence,
+)
 
 
 def test_classify_outcome():
@@ -31,3 +36,20 @@ def test_rerank_tiebreak_by_candidate_id():
             {"final_confidence": "execution_verified", "candidate_id": "mid"}]
     out = rerank(view)
     assert [r["candidate_id"] for r in out] == ["mid", "alpha", "zeta"]
+
+
+def test_classify_execution_records_failure_reason():
+    assert classify_execution(None, None) == ("execution_failed", "executor_failure")
+    assert classify_execution(8, 8) == (
+        "undecidable",
+        "positive_negative_no_difference",
+    )
+    assert classify_execution(19, 0) == ("verified", "target_reached")
+
+
+def test_rerank_uses_feedback_score_after_confidence_tier():
+    view = [
+        {"final_confidence": "high", "feedback_score": 1, "candidate_id": "low-score"},
+        {"final_confidence": "high", "feedback_score": 3, "candidate_id": "high-score"},
+    ]
+    assert rerank(view)[0]["candidate_id"] == "high-score"

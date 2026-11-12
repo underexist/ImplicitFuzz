@@ -3,6 +3,7 @@ import sqlite3
 from implicitfuzz.pilot.validate import (
     validate_schema,
     validate_field_existence,
+    validate_slice_support,
     validate_synthesizability,
 )
 
@@ -86,3 +87,53 @@ def test_synthesizability_heuristic():
     assert res[0]["synthesizable"] is True   # sqe->fd
     assert res[1]["synthesizable"] is False
     assert res[2]["synthesizable"] is True   # premise always synthesizable
+
+
+def _bundle(*, slice_text="ctx->nr_user_files", ledger=None, clues=None):
+    if ledger is None:
+        ledger = [{
+            "function": "io_sqe_files_register",
+            "semantic_op": "write",
+            "access_path_symbolic": "io_ring_ctx.nr_user_files",
+            "numeric_kind": "gep_offsets",
+            "access_path_numeric": "[160]",
+        }]
+    return {
+        "code_slices": [{"label": "gate", "text": slice_text}],
+        "field_clues": clues or ["ctx->nr_user_files"],
+        "ledger": ledger,
+    }
+
+
+def test_slice_support_requires_slice_and_ledger_evidence():
+    pred = {"terms": [_term("premise", "io_ring_ctx.nr_user_files")], "abstain": False}
+    supported = validate_slice_support(_bundle(), pred)
+    assert supported["passed"] is True
+    assert supported["per_term"][0]["evidence"] == ["field_clue", "ledger", "slice"]
+
+    no_slice = validate_slice_support(
+        _bundle(slice_text="if (fd < limit)", clues=["other->field"]), pred)
+    assert no_slice["passed"] is False
+    assert no_slice["per_term"][0]["supported"] is False
+
+
+def test_synthesis_requires_write_and_user_control_when_bundle_is_present():
+    pred = {"terms": [
+        _term("premise", "io_ring_ctx.nr_user_files"),
+        _term("activation", "io_ring_ctx.nr_user_files", relation="state is ready"),
+        _term("param_align", "io_ring_ctx.nr_user_files", relation="fd < ctx->nr_user_files",
+              align_target="sqe->fd"),
+    ], "abstain": False}
+    result = validate_synthesizability(pred, bundle=_bundle())
+    assert result["passed"] is False
+    assert [r["synthesizable"] for r in result["per_term"]] == [True, False, True]
+
+
+def test_synthesis_rejects_missing_write_even_with_settable_parameter():
+    pred = {"terms": [
+        _term("param_align", "io_ring_ctx.nr_user_files", relation="fd < limit",
+              align_target="sqe->fd"),
+    ], "abstain": False}
+    result = validate_synthesizability(pred, bundle=_bundle(ledger=[]))
+    assert result["passed"] is False
+    assert result["per_term"][0]["reason"] == "missing_write_evidence"

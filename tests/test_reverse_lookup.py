@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 from implicitfuzz.evidence.gates import derive_gate_seed_candidates
 from implicitfuzz.evidence.reverse_lookup import (
@@ -122,3 +123,11 @@ def test_summary_counts():
     assert summ["gate_prior_write_candidates"] == 1
     assert summ["gates_with_prior_write"] == 1
     assert summ["cross_tu_prior_writes"] == 1
+
+
+def test_real_reverse_lookup_wrapper_declares_two_tu_inputs():
+    script = Path(__file__).parents[1] / "extraction/scripts/run_reverse_lookup_smoke.sh"
+    text = script.read_text()
+    assert "--rsrc-bc" in text
+    assert "--rw-bc" in text
+    assert "build_reverse_lookup_smoke.py" in text

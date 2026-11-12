@@ -6,17 +6,20 @@ skips it)."""
 
 from __future__ import annotations
 from implicitfuzz.pilot.validate import (validate_schema, validate_field_existence,
+                                         validate_slice_support,
                                          validate_synthesizability)
 from implicitfuzz.pilot.eval import score_terms, score_terms_relaxed, _term_key
 
 
-def score_run(judge_output: dict, truth: dict, conn=None) -> dict:
+def score_run(judge_output: dict, truth: dict, conn=None, bundle=None) -> dict:
     terms, tterms = judge_output.get("terms", []), truth.get("terms", [])
     fe = validate_field_existence(conn, judge_output) if conn is not None else None
+    ss = validate_slice_support(bundle, judge_output) if bundle is not None else None
     return {
         "schema": validate_schema(judge_output),
         "field_existence": fe,
-        "synthesizability": validate_synthesizability(judge_output),
+        "slice_support": ss,
+        "synthesizability": validate_synthesizability(judge_output, bundle=bundle),
         "exact": score_terms(terms, tterms),
         "relaxed": score_terms_relaxed(terms, tterms),
         "abstain": bool(judge_output.get("abstain", False)),
@@ -60,7 +63,19 @@ def guard_consistency(scored_by_model: dict, negative_gate_ids) -> dict:
                 fired[gid] = None
                 continue
             fe = s.get("field_existence")
-            fired[gid] = (not s["schema"]) or (fe is not None and not fe["passed"])
+            ss = s.get("slice_support")
+            syn = s.get("synthesizability")
+            synthesis_failed = False
+            if isinstance(syn, dict):
+                synthesis_failed = not syn.get("passed", False)
+            elif isinstance(syn, list):
+                synthesis_failed = any(not row.get("synthesizable", False) for row in syn)
+            fired[gid] = (
+                (not s["schema"])
+                or (fe is not None and not fe["passed"])
+                or (ss is not None and not ss["passed"])
+                or synthesis_failed
+            )
         out[model] = fired
     return out
 

@@ -34,7 +34,7 @@ def test_read_fixed_file_executable():
     c = adapt_gate("read_fixed_file", RFF_DEF, RFF_RUN)
     assert c["executable"] is True
     assert c["gate_family"] == "fixed_file" and c["operation"] == "READ"
-    assert c["signal_function"] == "io_read"
+    assert c["signal_function"] == "io_issue_sqe"
     assert c["field_relation"] == "fd < nr_user_files"
     assert c["static_confidence"] == "high" and c["unsupported_reason"] is None
 

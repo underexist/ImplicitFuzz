@@ -63,16 +63,33 @@ opcode for deep-callee writes, to avoid overclaim). Rows carry
 Matching runs through a shared field-key helper
 (`src/implicitfuzz/evidence/field_key.py`) used by both gate derivation and
 reverse-lookup, so numeric-only fields are not silently dropped at the gate
-side. v1 matches symbolic field keys only; the numeric branch is
-reserved for a follow-up extractor-symbolization upgrade (numeric-only
-access_facts currently carry no struct type, so `ctx->nr_user_files` and
-peers stay unsymbolized until then). See
+side. The extractor now conservatively upgrades an unambiguous DWARF
+`i8* + byte offset` access to a symbolic field, including anonymous nested
+aggregates. The numeric offset remains in the same fact for layout cross-checks;
+ambiguous offsets still fall back to numeric-only. Thus the real
+`io_ring_ctx.nr_user_files` accesses at offset 160 now participate in symbolic
+reverse lookup without guessing among the other structures that also use that
+offset. See
 `docs/superpowers/specs/2026-07-10-reverse-lookup-gate-prior-write-design.md`
 (§0 决策修订) and the plan under `docs/superpowers/plans/`.
 
-Smoke entry point: `extraction/scripts/build_reverse_lookup_smoke.py`
-(ingest multi-TU facts → gate seeds → reverse lookup; asserts ≥1 cross-TU
-prior write).
+Smoke entry points:
+
+- `extraction/scripts/build_reverse_lookup_smoke.py` accepts already extracted
+  JSONL facts and is useful for fixtures or alternate corpora.
+- `extraction/scripts/run_reverse_lookup_smoke.sh` extracts the real
+  `rsrc.c` + `rw.c` bitcodes with the server LLVM/SVF runtime, then invokes the
+  Python smoke. It asserts at least one cross-TU prior write and prints the
+  matched field, writer TU/function, and gated TU/function.
+
+The real acceptance command is:
+
+```bash
+extraction/scripts/run_reverse_lookup_smoke.sh
+```
+
+It uses `/tmp/io_uring_rsrc.bc` and `/tmp/io_uring_rw.bc` by default, with
+fallbacks under `/tmp/implicitfuzz-io_uring-all/bc/`.
 
 ## Next
 

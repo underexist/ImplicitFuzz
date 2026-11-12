@@ -256,14 +256,14 @@ def check_facts(facts: list[dict]) -> list[str]:
     # so main's value is intentionally NOT expected to match alloc_node's.
     alloc_node_site = consistent_allocation_site("alloc_node")
     main_site = consistent_allocation_site("main")
-    if alloc_node_site and not alloc_node_site[1].startswith("alloc_node#addr"):
+    if alloc_node_site and "alloc_node#ord" not in alloc_node_site[1]:
         errors.append(
-            f"alloc_node base_object.value expected to start with 'alloc_node#addr', "
+            f"alloc_node base_object.value expected to contain 'alloc_node#ord', "
             f"got {alloc_node_site[1]!r}"
         )
-    if main_site and not main_site[1].startswith("main#addr"):
+    if main_site and "main#ord" not in main_site[1]:
         errors.append(
-            f"main base_object.value expected to start with 'main#addr', got {main_site[1]!r}"
+            f"main base_object.value expected to contain 'main#ord', got {main_site[1]!r}"
         )
     if main_site and alloc_node_site and main_site == alloc_node_site:
         errors.append(

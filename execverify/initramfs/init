@@ -20,7 +20,7 @@ echo "=== EXECVERIFY_EXECPROG_RC=$? ===" > /dev/console
 echo "=== EXECVERIFY_COVERFILES ===" > /dev/console
 $BB find / -maxdepth 3 -name 'cover*' 2>/dev/null > /dev/console
 echo "=== EXECVERIFY_COVERFILE_BEGIN ===" > /dev/console
-for f in /tmp/cover*; do echo "--file $f--" > /dev/console; $BB cat "$f" 2>/dev/null | head -30 > /dev/console; done
+for f in /tmp/cover*; do echo "--file $f--" > /dev/console; $BB cat "$f" 2>/dev/null > /dev/console; done
 echo "=== EXECVERIFY_COVERFILE_END ===" > /dev/console
 echo "=== EXECVERIFY_DONE ===" > /dev/console
 $BB sleep 1

@@ -34,6 +34,23 @@ def test_guard_consistency_fires_on_schema_or_field_fail():
     assert g["neg1"] is True and g["neg2"] is True and g["neg3"] is False
 
 
+def test_guard_consistency_fires_on_slice_or_synthesis_failures():
+    scored = {"m": {
+        "neg_slice": {
+            "schema": True, "field_existence": {"passed": True},
+            "slice_support": {"passed": False},
+            "synthesizability": {"passed": True},
+        },
+        "neg_synth": {
+            "schema": True, "field_existence": {"passed": True},
+            "slice_support": {"passed": True},
+            "synthesizability": {"passed": False},
+        },
+    }}
+    g = guard_consistency(scored, ["neg_slice", "neg_synth"]) ["m"]
+    assert g["neg_slice"] is True and g["neg_synth"] is True
+
+
 def test_inter_model_agreement_jaccard():
     runs = {"a": {"g": {"terms": [{"class": "activation", "field_ref": "s.x", "align_target": ""}]}},
             "b": {"g": {"terms": [{"class": "activation", "field_ref": "s.x", "align_target": ""},
