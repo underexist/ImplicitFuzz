@@ -38,7 +38,7 @@ Extractor ──(交接①)──> Generator ──run_program──> VM(syz-exe
 | 研究内容 | **分叉交接**：每个 (target, rep) 只跑一次 Extractor 研究对话，在交接这一步分叉成 JSON 和自由文本两份。两组拿到的知识相同。 |
 | 内容要求 | 两种格式的提示词里，"要写哪些内容"的清单完全一样（`prompts.CONTENT_CHECKLIST`），只有格式要求不同。 |
 | 交接长度 | 两种格式的输出上限一样（`handoff_max_tokens`）。分析时比较"内容字符数"（JSON 只计字段值，不计键名和标点）：报告长度和遗漏率的相关性，并只在"FT 不短于 ST"的配对里重新比较，排除"ST 只是写得更多"的解释。 |
-| 模型 | 所有组用同一个 Gemini 模型（syz-aflow 只支持 Gemini）。 |
+| 模型 | 三组都用同一个 DeepSeek 模型；SeedGen 通过只做 API 转换的适配器接入（见第 5 节）。 |
 | 预算 | 每个任务的 token 上限相同（SeedGen 用 `-token-limit`）；研究对话的 token 两组都全额计入。补回组和重跑组的预算和主实验相同。 |
 | 工具 / VM | 工具集相同；每组 2 台 VM，每个任务开始前重启（`-snapshot`）；目标顺序在每组内按 rep 随机打乱。 |
 | 判定 | 所有组的最终种子按随机顺序、在同一批 VM 上各**复核** 3 次，判定程序不区分组别。 |
@@ -60,46 +60,77 @@ Extractor ──(交接①)──> Generator ──run_program──> VM(syz-exe
 把 `targets/PREREGISTRATION.md` 填好再开跑，提交到仓库（带时间戳）。内容包括：目标选取规则、主指标、主要检验、
 补回实验的选取规则。这样可以回应审稿人关于"挑目标、挑指标"的质疑。
 
-## 5. 准备工作
+## 5. 准备工作（ImplicitFuzz-dev 服务器）
 
-### VM 镜像要求
-- 内核以 `nokaslr` 启动，开启 `CONFIG_KCOV`、`CONFIG_DEBUG_INFO_BTF`、`CONFIG_KPROBES`、`CONFIG_BPF_SYSCALL`、
-  `CONFIG_DEBUG_INFO`。
-- 镜像里有 `/root/syz-execprog`、`/root/syz-executor`，以及支持 `-B line` 的 `bpftrace`（Debian bullseye 自带的版本
-  太旧，换成官方静态版）。VM 用 `-snapshot` 启动，所以这些要写进镜像。
-- `scripts/vm.sh` 给了 4 台 VM 的启动和重启脚本（端口 10021–10024）。
+### 执行环境：框架自己启动客体（`vm.backend: qemu`）
+- 每个客体用**和 syz-manager 相同的 initramfs 客体**（`p1-loop-l0-20261112/guest/initramfs.cpio.gz`，自带 sshd），
+  通过 `qemu-kvm-guarded` 启动（每次启动前会跑 `kvm-preflight.sh`）。内核是 6.1 KASAN+KCOV，带 `nokaslr`。
+- 客体启动、ssh 连通后，框架把 `syz-execprog`、`syz-executor` 和**静态版 bpftrace** 拷进去（`vm.qemu.provision`）。
+  initramfs 只存在内存里，所以每次启动都要拷一遍，大约几秒钟。
+- 每个任务开始前重启客体（`restart_between_tasks`），状态干净，作用等同于 `-snapshot`。
+- 客体里是 busybox，所以远程脚本按 POSIX sh 写，已经在 dash 上实测过。
+- 不再需要 `scripts/vm.sh`（那个脚本只用于 `backend: ssh`，也就是自己事先启动好的 VM）。
 
-### 选目标（建议 15–25 个）
-见 `targets/targets.example.yaml` 顶部说明。约 1/3 的目标要"PC 好到、状态难到"，这类目标最能拉开差距。
-每个目标写完，用 `ifz probe-test` 跑一个手写种子，确认探针能挂上、取到的值合理。
+**需要你确认的三件事**（`ifz check-env` 都会检查）：
+1. `kernel.config` 里开了 `CONFIG_DEBUG_INFO_BTF`、`CONFIG_KPROBES`、`CONFIG_BPF_SYSCALL`、`CONFIG_KCOV`、`CONFIG_DEBUG_INFO`。
+   没有 BTF 的话，探针无法把 `arg0` 转换成结构体指针。如果暂时没法重编内核，可以先只用"PC 到达"作为判定
+   （目标里不写 `probe`），但论文的"状态目标"会被削弱。
+2. `kernel.vmlinux` 必须和客体启动的 bzImage 是**同一次编译**的产物，否则 PC 对不上源码行。
+3. 一个**静态链接**的 bpftrace（客体里没有动态库），放到 `vm.qemu.provision` 写的位置。
 
-### 金标准（3–5 个目标）
-每个目标写一个 `targets/gold/<target_id>.yaml`，**只看源码写，不看任何交接**：
-```yaml
-constraints:
-  - {text: "socket 处于 TCP_LISTEN (10)，在调用 tcp_disconnect 之前", category: object_state}
-  - {text: "接受队列非空：另一个 socket 已 connect 到它并完成握手", category: ordering}
+### 模型：三组都用 DeepSeek
+- 自由文本组和结构化组：`llm.base_url: https://api.deepseek.com`，`DEEPSEEK_API_KEY`。
+- SeedGen 组：`syz-aflow` 原本只支持 Gemini，`patches/syzkaller-d305-openai-provider.patch` 给它加了一个
+  `-provider openai` 后端，只做 API 格式转换，**工作流、提示词和工具都不改**。这个补丁还加了一个可选的环境变量
+  `SYZ_AFLOW_SSHKEY`，因为 initramfs 客体只接受 `guest/id_ed25519` 这把密钥。论文里要写明这两处改动。
+- 编译（不改动你固定版本的 syzkaller 目录，另开一个 git worktree）：
+  ```bash
+  SYZ=/home/xujunru/syzkaller-d30566576f/syzkaller bash scripts/build_syz_aflow.sh
+  # 输出的 syz-aflow 路径填到 seedgen.syz_aflow
+  ```
+- DeepSeek 思考模式在多轮工具调用中需要回传 `reasoning_content`，框架和适配器都已经处理。如果接口报错说不接受，
+  就给适配器设 `OPENAI_DROP_REASONING=1`（写进 `seedgen.env`）。
+
+### 选目标：从事实库生成草稿（建议保留 15–25 个）
+```bash
+DEV=/path/to/ImplicitFuzz-dev
+ifz facts-targets --facts $DEV/data/facts/io_uring.yaml $DEV/data/facts/file.yaml \
+    --states $DEV/data/facts/states.yaml --kernel-src /home/xujunru/linux-6.1 \
+    --out targets/targets.draft.yaml --gold-dir targets/gold
 ```
+- 每个有状态事实的操作会生成一个**禁用状态**的草稿（当前事实库共 57 个），按已重放验证的事实数排序，并从
+  `states.yaml` 拿到状态含义和字段。对每个要保留的目标：
+  1. 把 `line` 从守卫行移到守卫之后**成功路径**的第一行；
+  2. 核对 `function`，写探针（`attach`、`record`、`predicate`；字段提示已经写在草稿里）；
+  3. 删掉 `disabled: true`，复制到 `targets/targets.yaml`，再用 `ifz probe-test` 跑一个手写种子确认。
+- 只依赖 `fd.open` 的操作（close、dup 这类）太简单，建议去掉。io_uring 里依赖注册表、ring 状态或模式参数的操作
+  （注册/注销文件和缓冲区、ENABLE_RINGS、READ_FIXED/WRITE_FIXED、enter）最适合当"状态目标"。
+
+### 金标准：草稿也自动生成了
+`targets/gold/<id>.yaml` 列出该操作的 requires/forbids 事实，以及能建立每个所需状态的操作，并用 `verified` 标出
+已重放验证的那些。**只保留你在源码里确认过的条目**，未验证又没核对的删掉。保留 3–5 个目标的金标准即可。
+注意：金标准来自你的事实库，所以论文里要写明它的来源和验证状态。
 
 ## 6. 运行步骤
 
 ```bash
 git clone -b mas-handoff https://github.com/underexist/ImplicitFuzz && cd ImplicitFuzz
-python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt && pip install -e .
-ifz dry-run                                   # 离线自检：不需要 API key 和 VM
+/path/to/python3.13 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt && pip install -e .
+ifz dry-run                                    # 离线自检：不需要 API key 和 VM
 
-cp configs/experiment.example.yaml configs/experiment.yaml      # 填路径
-cp configs/seedgen_base.example.json configs/seedgen_base.json  # 用你现在跑 syz-aflow 的输入
-cp targets/targets.example.yaml targets/targets.yaml            # 写目标；再写 targets/gold/*.yaml
-export GEMINI_API_KEY=...  GOOGLE_API_KEY=$GEMINI_API_KEY       # 后者给 syz-aflow 用
-# 可选：评判用另一家的模型，在 llm.judge_base_url / judge_api_key_env / judge_model 里配置
+cp configs/experiment.example.yaml configs/experiment.yaml      # 核对所有标了 CHECK 的路径
+cp configs/seedgen_base.example.json configs/seedgen_base.json  # 填 KernelCommit
+export DEEPSEEK_API_KEY=...
+SYZ=/home/xujunru/syzkaller-d30566576f/syzkaller bash scripts/build_syz_aflow.sh
 
-bash scripts/vm.sh start-all
-ifz check-env -c configs/experiment.yaml       # 必须全部 [ok]
+ifz facts-targets ...                          # 见上一节；整理出 targets/targets.yaml 和 targets/gold/
+ifz check-env -c configs/experiment.yaml       # 会逐个启动 4 个客体并在第一个上挂一遍所有探针；必须全部 [ok]
 ifz probe-test -c configs/experiment.yaml --target <id> --program my_seed.syz
 
-# 冒烟测试（约 1 小时）：复制一份配置为 configs/smoke.yaml，只留 2 个目标、reps: 1、out_dir: runs/smoke
+# 冒烟测试（约 1 小时）：复制一份配置为 configs/smoke.yaml，只留 2 个目标、reps: 1、out_dir: runs/smoke；
+# SeedGen 也用这 2 个目标单独跑一次，确认适配器和 ssh 密钥都没问题
 ifz run -c configs/smoke.yaml --hours 1
+ifz seedgen prepare -c configs/smoke.yaml && ifz seedgen run -c configs/smoke.yaml --hours 1 --reps 0
 
 # ① 主实验：两个 tmux 窗口同时开始
 ifz seedgen prepare -c configs/experiment.yaml
@@ -112,21 +143,22 @@ ifz seedgen collect -c configs/experiment.yaml
 ifz reverify -c configs/experiment.yaml
 ifz analyze  -c configs/experiment.yaml --audit      # 同时导出 analysis/audit_sample.csv
 
-# ③ 补回实验（约 4 小时，4 台 VM）：从失败的 FT 任务里选 12 个，ftr/ftx 配对交错进行
+# ③ 补回实验（约 4 小时，4 个客体）：从失败的 FT 任务里选 12 个，ftr/ftx 配对交错进行
 ifz repair select -c configs/experiment.yaml --max 12
 ifz repair run    -c configs/experiment.yaml --vms 0,1,2,3
 ifz reverify      -c configs/experiment.yaml          # 只会复核新增的 ftr/ftx 种子
 
 # ④ 人工核验：在等待 ③ 的时候填写 audit_sample.csv 的 human 列（full/partial/absent），然后
-ifz analyze -c configs/experiment.yaml --skip-judge --audit-score runs/cscwd27/analysis/audit_sample.csv
-# 注意：不加 --skip-judge 也可以，评判结果有缓存，不会重复花钱
+ifz analyze -c configs/experiment.yaml --audit-score runs/cscwd27/analysis/audit_sample.csv
+# 评判结果有缓存，重复运行不会重复花钱
 ```
 
 注意事项：
-- `--hours 24` 表示 24 小时后不再启动新任务。任务按 rep 顺序推进，中途停下时各组完成的重复次数仍然对齐。三次重复都在
-  **同一个 24 小时窗口**里完成。
-- `reverify` 和 `repair run` 要占用 VM，不要和 `ifz run` 同时跑。
-- 主实验如果只完成了部分任务，就按实际完成的配对来分析，不要临时延长某一组的时间。
+- `--hours 24` 表示 24 小时后不再启动新任务。任务按 rep 顺序推进，中途停下时各组完成的重复次数仍然对齐。
+- `reverify` 和 `repair run` 要占用客体，不要和 `ifz run` 同时跑。
+- 内存：同时运行 4 个框架客体加 2 个 SeedGen 客体，每个 4 GB，一共约 24 GB。
+- SeedGen 的第 1 次重复会自己编一次内核；第 2、3 次重复开始前，会自动共享第 1 次的内核构建缓存（不共享 LLM 缓存）。
+- 客体的串口日志在 `/tmp/ifz-qemu/vm<i>/console.log`，内核崩溃时保留最近 3 次启动的日志。
 
 ### 回传给我分析
 ```bash
@@ -162,7 +194,7 @@ tar czf results.tgz runs/cscwd27/{results,extraction,reverify,analysis,events,re
 2. **相对遗漏**：参考集来自同一个 Extractor。缓解：少量目标上的金标准校准；执行层面的约束违反分析。
 3. **评判模型偏差**：用另一家的模型做评判，并人工核验、报告 kappa。
 4. **验证器能看到探针原始值**：两组相同，会抬高绝对成功率，但不影响组间比较。
-5. **SeedGen 不对等**：工具链不同，也拿不到状态目标。只作为"只追求 PC 可达的现有工作流"的外部参照。
+5. **SeedGen 不对等**：工具链不同，也拿不到状态目标，而且它的提示词是针对 Gemini 调过的，换成 DeepSeek 可能表现变差。只作为"只追求 PC 可达的现有工作流"的外部参照；有条件的话，用 Gemini 跑几个目标的 SeedGen 作为参照。
 6. **规模**：目标数量少，只有一个模型和一个内核版本，所以使用精确检验并报告效应量，外推要谨慎。
 7. **补回实验的选择**：只选了失败的 FT 任务，存在向均值回归的可能，所以用原样重跑组（ftx）作对照。
 

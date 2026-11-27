@@ -6,11 +6,14 @@ base64-encoded inside a remote bash script whose output is split by markers.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
+import os
 import queue
 import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -98,7 +101,7 @@ rm -rf "$D"; mkdir -p "$D"; cd "$D"
 echo '{prog_b64}' | base64 -d > prog.syz
 BT=0
 if [ -n '{bt_b64}' ]; then BT=1; fi
-dmesg -C >/dev/null 2>&1 || true
+dmesg -c >/dev/null 2>&1 || dmesg -C >/dev/null 2>&1 || true
 BTD={rdir}/bt_{bt_hash}
 if [ $BT = 1 ]; then
   # One long-lived bpftrace per probe script (attach cost is paid once per task, not per execution).
@@ -179,7 +182,7 @@ class SSHExecutor:
             args=" ".join(shlex.quote(a) for a in self.cfg.execprog_args))
         t0 = time.time()
         try:
-            p = subprocess.run(self._ssh() + ["bash", "-s"], input=script, capture_output=True, text=True,
+            p = subprocess.run(self._ssh() + [self.cfg.remote_shell, "-s"], input=script, capture_output=True, text=True,
                                timeout=self.cfg.exec_timeout + self.cfg.probe_attach_timeout + 90)
         except subprocess.TimeoutExpired:
             res.vm_error = "ssh timed out (VM hung?)"
@@ -281,14 +284,138 @@ class VMPool:
         self.queues[arm].put(ex)
 
 
+def make_executor(cfg, i: int):
+    if cfg.vm.backend == "qemu":
+        return QemuExecutor(i, cfg.vm)
+    if cfg.vm.backend != "ssh":
+        raise SystemExit(f"unknown vm.backend '{cfg.vm.backend}' (ssh | qemu)")
+    return SSHExecutor(cfg.vm.instances[i], cfg.vm, i)
+
+
+def vm_indices(cfg) -> list[int]:
+    return list(range(cfg.vm.count if cfg.vm.backend == "qemu" else len(cfg.vm.instances)))
+
+
 def make_pool(cfg, arms: list[str]) -> VMPool:
     by_arm = {}
     for arm in arms:
         idxs = cfg.vm.arm_vms.get(arm)
         if not idxs:
             raise SystemExit(f"vm.arm_vms has no VMs for arm '{arm}'")
-        by_arm[arm] = [SSHExecutor(cfg.vm.instances[i], cfg.vm, i) for i in idxs]
+        by_arm[arm] = [make_executor(cfg, i) for i in idxs]
     return VMPool(by_arm)
+
+
+_QEMU_PROCS: list = []
+
+
+def _kill_all_qemu():
+    for ex in list(_QEMU_PROCS):
+        ex.stop()
+
+
+atexit.register(_kill_all_qemu)
+
+
+class QemuExecutor(SSHExecutor):
+    """Boots its own guest (fresh RAM-only initramfs per boot), provisions tools over ssh, then behaves
+    like SSHExecutor. restart() = kill + fresh boot, i.e. a clean guest per task."""
+
+    def __init__(self, index: int, vmcfg: VMConfig):
+        q = vmcfg.qemu
+        inst = VMInstance(name=f"qvm{index}", host="127.0.0.1", port=q.base_port + index, user="root", key=q.ssh_key)
+        super().__init__(inst, vmcfg, index)
+        self.q = q
+        self.proc: subprocess.Popen | None = None
+        self.logdir = os.path.join(q.workdir, f"vm{index}")
+        self.boots = 0
+        _QEMU_PROCS.append(self)
+
+    def command(self) -> list[str]:
+        q = self.q
+        accel = ["-enable-kvm", "-cpu", "host"] if q.accel == "kvm" else ["-accel", "tcg", "-cpu", "max"]
+        cmd = [q.bin, "-machine", "q35", *accel, "-m", str(q.mem), "-smp", str(q.smp), "-kernel", q.kernel]
+        if q.initrd:
+            cmd += ["-initrd", q.initrd]
+        if q.image:
+            cmd += ["-drive", f"file={q.image},format=raw,if=virtio,snapshot=on"]
+        cmd += ["-append", q.append, "-display", "none", "-no-reboot",
+                "-serial", f"file:{os.path.join(self.logdir, 'console.log')}",
+                "-device", f"{q.netdev},netdev=net0",
+                "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{self.inst.port}-:22",
+                *q.extra_args]
+        return cmd
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                self.proc.kill()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        self.proc = None
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def alive(self, timeout: int = 15) -> bool:
+        return self.running() and super().alive(timeout)
+
+    def restart(self) -> bool:
+        self.stop()
+        os.makedirs(self.logdir, exist_ok=True)
+        console = os.path.join(self.logdir, "console.log")
+        if os.path.exists(console):
+            os.replace(console, os.path.join(self.logdir, f"console.prev{self.boots % 3}.log"))
+        if self.q.preflight:
+            subprocess.run(["bash", self.q.preflight, os.path.join(self.logdir, "preflight.log")], timeout=60)
+        env = {**os.environ, **{k: str(v) for k, v in self.q.env.items()}}
+        self.boots += 1
+        with open(os.path.join(self.logdir, "qemu.log"), "a") as log:
+            self.proc = subprocess.Popen(self.command(), stdout=log, stderr=subprocess.STDOUT, env=env,
+                                         start_new_session=True)
+        deadline = time.time() + self.cfg.boot_wait
+        while time.time() < deadline:
+            if not self.running():
+                return False
+            if SSHExecutor.alive(self, timeout=10):
+                return self.provision()
+            time.sleep(3)
+        self.stop()
+        return False
+
+    def provision(self) -> bool:
+        for guest_path, host_path in self.q.provision.items():
+            try:
+                with open(host_path, "rb") as f:
+                    p = subprocess.run(self._ssh() + [f"mkdir -p $(dirname {shlex.quote(guest_path)}) && "
+                                                      f"cat > {shlex.quote(guest_path)} && chmod +x {shlex.quote(guest_path)}"],
+                                       stdin=f, capture_output=True, timeout=300)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print(f"[{self.name}] provisioning {guest_path} failed: {e}")
+                return False
+            if p.returncode != 0:
+                print(f"[{self.name}] provisioning {guest_path} failed: {p.stderr.decode(errors='replace')[-300:]}")
+                return False
+        return True
+
+    def console_tail(self, n: int = 3000) -> str:
+        try:
+            with open(os.path.join(self.logdir, "console.log"), errors="replace") as f:
+                return f.read()[-n:]
+        except OSError:
+            return ""
+
+    def execute(self, program: str, bt_script: str = "") -> ExecResult:
+        if not self.running() and not self.restart():
+            return ExecResult(vm=self.name, vm_error="guest failed to boot: " + self.console_tail(800))
+        res = super().execute(program, bt_script)
+        if res.vm_error and not self.running():
+            res.vm_error += "\n[guest died] console tail:\n" + self.console_tail(1500)
+        return res
 
 
 class FakeExecutor:

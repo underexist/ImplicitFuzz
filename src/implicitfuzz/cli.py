@@ -24,7 +24,7 @@ def cmd_check_env(args) -> int:
     from .probes import check_probe
     from .symbolize import Symbolizer
     from .targets import load_targets
-    from .vm import SSHExecutor
+    from .vm import make_executor, vm_indices
 
     cfg = _cfg(args)
     ok = True
@@ -94,28 +94,43 @@ def cmd_check_env(args) -> int:
         except Exception as e:  # noqa: BLE001
             report(False, f"llm: {e}")
 
-    print("vms")
-    for i, inst in enumerate(cfg.vm.instances):
-        ex = SSHExecutor(inst, cfg.vm, i)
+    print(f"vms (backend: {cfg.vm.backend})")
+    idxs = vm_indices(cfg) if not args.vms else [int(x) for x in args.vms.split(",")]
+    for i in idxs:
+        ex = make_executor(cfg, i)
+        if cfg.vm.backend == "qemu":
+            print(f"  booting {ex.name} ...")
+            if not ex.restart():
+                report(False, f"{ex.name}: guest did not come up over ssh on port {ex.inst.port}; "
+                              f"console tail:\n{ex.console_tail(1500)}")
+                continue
         if not ex.alive():
-            report(False, f"{ex.name}: ssh {inst.user}@{inst.host}:{inst.port} unreachable")
+            report(False, f"{ex.name}: ssh {ex.inst.user}@{ex.inst.host}:{ex.inst.port} unreachable")
             continue
-        p = ex.shell(f"ls -l {cfg.vm.execprog} {cfg.vm.executor}; {cfg.vm.bpftrace} --version; "
-                     "ls /sys/kernel/debug/kcov; cat /proc/cmdline", timeout=60)
-        report(p.returncode == 0, f"{ex.name}: binaries/bpftrace/kcov: {' | '.join(p.stdout.split(chr(10))[2:4])}")
+        p = ex.shell(f"ls -l {cfg.vm.execprog} {cfg.vm.executor} >/dev/null && echo BIN_OK; "
+                     f"{cfg.vm.bpftrace} --version 2>&1 | head -1; "
+                     "[ -e /sys/kernel/debug/kcov ] && echo KCOV_OK; [ -e /sys/kernel/btf/vmlinux ] && echo BTF_OK; "
+                     "cat /proc/cmdline", timeout=60)
+        out = p.stdout
+        report("BIN_OK" in out, f"{ex.name}: syz-execprog / syz-executor present")
+        report("bpftrace" in out.lower(), f"{ex.name}: bpftrace runs: {[l for l in out.splitlines() if 'bpftrace' in l.lower()][:1]}")
+        report("KCOV_OK" in out, f"{ex.name}: /sys/kernel/debug/kcov exists")
+        report("BTF_OK" in out, f"{ex.name}: /sys/kernel/btf/vmlinux exists (needed for struct casts in probes)")
         if "nokaslr" not in p.stdout:
             print(f"         note: {ex.name} kernel cmdline has no 'nokaslr' - make sure KASLR is off, "
                   f"otherwise KCOV PCs do not match vmlinux")
         res = ex.execute("getpid()\n", "")
         report(res.ok and bool(res.calls), f"{ex.name}: syz-execprog runs a program (calls={res.calls[:1]}, "
                                            f"pcs={sum(len(v) for v in res.cover.values())}) {res.vm_error or res.parse_error or res.stderr_tail[-300:]}"[:500])
-        if i == 0 and targets:
+        if i == idxs[0] and targets:
             for t in targets:
                 if not (t.probe or t.observe):
                     continue
                 r2 = ex.execute("getpid()\n", probe_script(t))
                 report(r2.probe_ready, f"{ex.name}: probe of {t.id} attaches"
                        + (f" -> {r2.probe_error[-300:]}" if not r2.probe_ready else ""))
+        if cfg.vm.backend == "qemu":
+            ex.stop()
     print("\nRESULT:", "all checks passed" if ok else "some checks FAILED")
     return 0 if ok else 1
 
@@ -134,10 +149,10 @@ def cmd_run(args) -> int:
 
 def cmd_reverify(args) -> int:
     from .runner import reverify
-    from .vm import SSHExecutor
+    from .vm import make_executor, vm_indices
     cfg = _cfg(args)
-    idx = [int(x) for x in args.vms.split(",")] if args.vms else range(len(cfg.vm.instances))
-    exes = [SSHExecutor(cfg.vm.instances[i], cfg.vm, i) for i in idx]
+    idx = [int(x) for x in args.vms.split(",")] if args.vms else vm_indices(cfg)
+    exes = [make_executor(cfg, i) for i in idx]
     reverify(cfg, exes, runs=args.runs)
     return 0
 
@@ -185,9 +200,9 @@ def cmd_repair(args) -> int:
         repair.select(cfg, max_tasks=args.max, include_partial=args.include_partial)
     else:
         from .llm import make_client
-        from .vm import SSHExecutor
-        idx = [int(x) for x in args.vms.split(",")] if args.vms else range(len(cfg.vm.instances))
-        exes = [SSHExecutor(cfg.vm.instances[i], cfg.vm, i) for i in idx]
+        from .vm import make_executor, vm_indices
+        idx = [int(x) for x in args.vms.split(",")] if args.vms else vm_indices(cfg)
+        exes = [make_executor(cfg, i) for i in idx]
         repair.run(cfg, make_client(cfg), exes, hours=args.hours)
     return 0
 
@@ -218,10 +233,13 @@ def cmd_probe_test(args) -> int:
     from .oracle import build_record, judge, probe_script
     from .runner import make_symbolizer
     from .targets import load_targets
-    from .vm import SSHExecutor
+    from .vm import make_executor
     cfg = _cfg(args)
     t = {t.id: t for t in load_targets(cfg.experiment.targets)}[args.target]
-    ex = SSHExecutor(cfg.vm.instances[args.vm], cfg.vm, args.vm)
+    ex = make_executor(cfg, args.vm)
+    if cfg.vm.backend == "qemu" and not ex.restart():
+        print("guest did not boot:\n" + ex.console_tail())
+        return 1
     prog = Path(args.program).read_text()
     print("--- bpftrace script ---\n" + probe_script(t))
     res = ex.execute(prog, probe_script(t))
@@ -230,6 +248,12 @@ def cmd_probe_test(args) -> int:
     print("--- oracle ---\n" + json.dumps(v.to_json(), indent=1))
     if res.probe_error:
         print("--- bpftrace error ---\n" + res.probe_error)
+    return 0
+
+
+def cmd_facts_targets(args) -> int:
+    from .facts_targets import draft
+    draft(args.facts, args.states, args.kernel_src, args.out, args.gold_dir)
     return 0
 
 
@@ -249,12 +273,13 @@ def main(argv=None) -> int:
     def add(name, fn, help_):
         p = sub.add_parser(name, help=help_)
         p.set_defaults(fn=fn)
-        if name != "dry-run":
+        if name not in ("dry-run", "facts-targets"):
             p.add_argument("-c", "--config", required=True)
         return p
 
     p = add("check-env", cmd_check_env, "validate paths, targets, LLM, VMs and probes")
     p.add_argument("--skip-llm", action="store_true")
+    p.add_argument("--vms", default="", help="only check these VM indices (default: all)")
     p = add("run", cmd_run, "run the ft/st arms")
     p.add_argument("--hours", type=float, default=None, help="stop starting new tasks after this many hours")
     p.add_argument("--targets", default="", help="comma-separated subset of target ids")
@@ -280,6 +305,12 @@ def main(argv=None) -> int:
     p.add_argument("--target", required=True)
     p.add_argument("--program", required=True)
     p.add_argument("--vm", type=int, default=0)
+    p = add("facts-targets", cmd_facts_targets, "draft targets + gold constraints from the dev fact base")
+    p.add_argument("--facts", nargs="+", required=True, help="e.g. data/facts/io_uring.yaml data/facts/file.yaml")
+    p.add_argument("--states", default="", help="data/facts/states.yaml")
+    p.add_argument("--kernel-src", default="", help="linux-6.1 tree (to resolve enclosing functions)")
+    p.add_argument("--out", default="targets/targets.draft.yaml")
+    p.add_argument("--gold-dir", default="targets/gold")
     p = add("dry-run", cmd_dry_run, "offline end-to-end smoke test")
     p.add_argument("--out", default="")
     args = ap.parse_args(argv)

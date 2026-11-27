@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Build syz-aflow with the OpenAI-compatible (DeepSeek) provider, WITHOUT touching the pinned syzkaller tree.
+#   SYZ=/home/xujunru/syzkaller-d30566576f/syzkaller bash scripts/build_syz_aflow.sh
+# Creates a git worktree next to the pinned checkout (same commit d305), applies
+# patches/syzkaller-d305-openai-provider.patch there, runs the adapter's unit tests and builds
+# <worktree>/syz-aflow. Point seedgen.syz_aflow at the printed path.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+SYZ=${SYZ:?set SYZ to the pinned syzkaller checkout}
+WT=${WT:-$(dirname "$SYZ")/syzkaller-aflow-openai}
+PATCH=$HERE/patches/syzkaller-d305-openai-provider.patch
+[ -f "${SYZ_ENV:-$(dirname "$SYZ")/env.sh}" ] && . "${SYZ_ENV:-$(dirname "$SYZ")/env.sh}" || true
+
+if [ ! -d "$WT" ]; then
+  git -C "$SYZ" worktree add --detach "$WT" HEAD
+fi
+cd "$WT"
+if git apply --check "$PATCH" 2>/dev/null; then
+  git apply "$PATCH"
+else
+  echo "patch already applied or does not apply; continuing" >&2
+fi
+go test ./pkg/aflow/backend/openai/
+go build -o syz-aflow ./tools/syz-aflow
+./syz-aflow 2>&1 | head -3 || true
+echo "built: $WT/syz-aflow"

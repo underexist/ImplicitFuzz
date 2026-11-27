@@ -57,14 +57,28 @@ def prepare(cfg) -> None:
                 if not link.exists():
                     os.symlink(entry.resolve(), link)
         elif rep > 0:
-            print(f"WARNING: no seedgen.shared_workdir; rep{rep} will rebuild the kernel in its own workdir")
+            print(f"note: no seedgen.shared_workdir; rep{rep} will share rep0's kernel build when it starts")
     print(f"prepared {len(targets)} targets x {cfg.experiment.reps} reps under {root}")
+
+
+def link_shared_cache(src: Path, dst: Path) -> None:
+    """Symlink every non-LLM cache entry type (kernel checkout/build, ...) from src into dst."""
+    if not src.exists():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in src.iterdir():
+        if entry.name in ("llm", "tmp") or not entry.is_dir():
+            continue
+        link = dst / entry.name
+        if not link.exists():
+            os.symlink(entry.resolve(), link)
+            print(f"[seedgen] {dst.parent.parent.name}: sharing cache/{entry.name} from {src.parent.parent.name}")
 
 
 def _cmd(cfg, rep: int) -> list[str]:
     sg = cfg.seedgen
     root = seedgen_dir(cfg) / f"rep{rep}"
-    cmd = [sg.syz_aflow, "-workflow", WORKFLOW, "-input", str(root / "tasks"), "-workdir", str(root / "workdir"),
+    cmd = [sg.syz_aflow, "-workflow", WORKFLOW, "-provider", sg.provider, "-input", str(root / "tasks"), "-workdir", str(root / "workdir"),
            "-parallel", str(sg.parallel), "-token-limit", str(sg.token_limit or cfg.budget.tokens_per_task),
            "-model", sg.model or cfg.llm.model, *sg.extra_args]
     if sg.syz_env:
@@ -79,11 +93,19 @@ def run(cfg, hours: float | None = None, reps: list[int] | None = None) -> None:
         if deadline and time.time() >= deadline:
             print("[seedgen] deadline reached, not starting further reps")
             break
+        if rep > 0 and not cfg.seedgen.shared_workdir:
+            link_shared_cache(root / "rep0" / "workdir" / "cache", root / f"rep{rep}" / "workdir" / "cache")
         cmd = _cmd(cfg, rep)
         log = root / f"rep{rep}" / "syz-aflow.log"
         print(f"[{iso()}] seedgen rep{rep}: {' '.join(shlex.quote(c) for c in cmd)}\n  log: {log}")
+        env = {**os.environ, **{k: str(v) for k, v in cfg.seedgen.env.items()}}
+        if cfg.seedgen.provider == "openai":
+            # same endpoint/key as the own arms unless overridden in seedgen.env
+            env.setdefault("OPENAI_BASE_URL", cfg.llm.base_url)
+            if cfg.api_key() and not env.get("OPENAI_API_KEY"):
+                env["OPENAI_API_KEY"] = cfg.api_key()
         with open(log, "a") as lf:
-            p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             try:
                 while p.poll() is None:
                     if deadline and time.time() >= deadline:

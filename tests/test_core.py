@@ -197,3 +197,32 @@ def test_repair_text_and_audit(tmp_path):
     r = score_audit(str(p))
     assert r["n"] == 4 and r["agreement_3way"] == 0.5 and r["agreement_absent_vs_present"] == 0.75
     assert abs(spearman([1, 2, 3, 4], [10, 20, 30, 40]) - 1.0) < 1e-9
+
+
+def test_qemu_command_and_facts_draft(tmp_path):
+    import yaml
+    from implicitfuzz.config import QemuConfig, VMConfig
+    from implicitfuzz.facts_targets import draft
+    from implicitfuzz.vm import QemuExecutor
+    q = QemuConfig(bin="qemu", kernel="bz", initrd="ird", base_port=2000, workdir=str(tmp_path), accel="tcg")
+    ex = QemuExecutor(3, VMConfig(backend="qemu", count=4, qemu=q))
+    cmd = " ".join(ex.command())
+    assert "-initrd ird" in cmd and "hostfwd=tcp:127.0.0.1:2003-:22" in cmd and "-accel tcg" in cmd
+    assert not ex.running()
+    facts = {"subsystem": "io_uring", "operations": [
+        {"op": "io_uring_enter", "requires": [], "establishes": [],
+         "forbids": [{"state": "ring.disabled", "errno": "EBADFD", "kernel": "io_uring/io_uring.c:3192",
+                      "validation": "replay_passed"}]},
+        {"op": "io_uring_register$IORING_REGISTER_ENABLE_RINGS", "requires": [], "forbids": [],
+         "establishes": []},
+        {"op": "io_uring_setup", "requires": [], "forbids": [],
+         "establishes": [{"state": "ring.disabled", "kernel": "io_uring/io_uring.c:306"}]}]}
+    (tmp_path / "f.yaml").write_text(yaml.safe_dump(facts))
+    (tmp_path / "s.yaml").write_text(yaml.safe_dump({"states": [{"name": "ring.disabled", "meaning": "R_DISABLED",
+                                                                "field": "io_ring_ctx.flags"}]}))
+    n = draft([str(tmp_path / "f.yaml")], str(tmp_path / "s.yaml"), "", str(tmp_path / "t.yaml"), str(tmp_path / "g"))
+    assert n == 1
+    t = yaml.safe_load((tmp_path / "t.yaml").read_text())["targets"][0]
+    assert t["disabled"] and t["file"] == "io_uring/io_uring.c" and t["line"] == 3192 and "EBADFD" in t["goal"]
+    g = yaml.safe_load((tmp_path / "g" / "io_uring_enter.yaml").read_text())["constraints"]
+    assert g[0]["verified"] and "must NOT hold" in g[0]["text"]

@@ -1,0 +1,635 @@
+diff --git a/pkg/aflow/action/crash/config.go b/pkg/aflow/action/crash/config.go
+index 057aee1f7..090fd801d 100644
+--- a/pkg/aflow/action/crash/config.go
++++ b/pkg/aflow/action/crash/config.go
+@@ -6,6 +6,7 @@ package crash
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"os"
+ 	"path/filepath"
+ 
+ 	"github.com/google/syzkaller/pkg/build"
+@@ -152,6 +153,12 @@ func BuildConfig(args TargetConfig, workdir string) (*mgrconfig.Config, error) {
+ 	if err := mgrconfig.SetTargets(cfg); err != nil {
+ 		return nil, err
+ 	}
++	// Local addition (not upstream): guests that only accept a specific ssh key
++	// (e.g. an initramfs guest) can be used by setting SYZ_AFLOW_SSHKEY.
++	if key := os.Getenv("SYZ_AFLOW_SSHKEY"); key != "" {
++		cfg.SSHKey = key
++		cfg.SSHUser = "root"
++	}
+ 	if err := mgrconfig.Complete(cfg); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/aflow/backend/openai/openai.go b/pkg/aflow/backend/openai/openai.go
+new file mode 100644
+index 000000000..22accadbb
+--- /dev/null
++++ b/pkg/aflow/backend/openai/openai.go
+@@ -0,0 +1,402 @@
++// Copyright 2026 syzkaller project authors. All rights reserved.
++// Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
++
++// Package openai implements an aflow backend for OpenAI-compatible chat completion APIs
++// (DeepSeek, vLLM, OpenAI, ...). It only translates the request/response format; workflows,
++// prompts and tools are unchanged.
++package openai
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/google/syzkaller/pkg/aflow/backend"
++)
++
++type Config struct {
++	// BaseURL of the API, e.g. https://api.deepseek.com (the /chat/completions suffix is added).
++	BaseURL string
++	// APIKeys; requests are distributed round-robin over clients.
++	APIKeys []string
++	// Model used for every model category.
++	Model string
++	// MaxTokens is sent as max_tokens if > 0.
++	MaxTokens int
++	// ExtraBody is merged into every request body (e.g. {"thinking": {"type": "enabled"}}).
++	ExtraBody map[string]any
++	// DropReasoning stops sending reasoning_content back in the history.
++	DropReasoning bool
++	// RequestTimeout per HTTP request (default 10 minutes, like the Gemini backend).
++	RequestTimeout time.Duration
++	// HTTPClient for tests.
++	HTTPClient *http.Client
++}
++
++type Provider struct {
++	cfg  Config
++	next atomic.Uint64
++}
++
++func NewProvider(cfg Config) (*Provider, error) {
++	if cfg.BaseURL == "" {
++		return nil, errors.New("openai backend: empty base URL")
++	}
++	if len(cfg.APIKeys) == 0 {
++		return nil, errors.New("openai backend: no API key")
++	}
++	if cfg.Model == "" {
++		return nil, errors.New("openai backend: -model must be set")
++	}
++	if cfg.RequestTimeout == 0 {
++		cfg.RequestTimeout = 10 * time.Minute
++	}
++	if cfg.HTTPClient == nil {
++		cfg.HTTPClient = &http.Client{}
++	}
++	return &Provider{cfg: cfg}, nil
++}
++
++func (p *Provider) Client(ctx context.Context) (backend.Client, error) {
++	idx := p.next.Add(1) % uint64(len(p.cfg.APIKeys))
++	return &client{p: p, key: p.cfg.APIKeys[idx]}, nil
++}
++
++func (p *Provider) Models(ctx context.Context) ([]string, error) {
++	return []string{p.cfg.Model}, nil
++}
++
++func (p *Provider) ResolveModels(category backend.ModelCategory) []string {
++	return []string{p.cfg.Model}
++}
++
++func (p *Provider) Close() error {
++	return nil
++}
++
++type client struct {
++	p   *Provider
++	key string
++}
++
++// Wire format.
++type chatMessage struct {
++	Role             string     `json:"role"`
++	Content          *string    `json:"content"`
++	ReasoningContent string     `json:"reasoning_content,omitempty"`
++	ToolCalls        []toolCall `json:"tool_calls,omitempty"`
++	ToolCallID       string     `json:"tool_call_id,omitempty"`
++	Name             string     `json:"name,omitempty"`
++}
++
++type toolCall struct {
++	ID       string       `json:"id"`
++	Type     string       `json:"type"`
++	Function functionCall `json:"function"`
++}
++
++type functionCall struct {
++	Name      string `json:"name"`
++	Arguments string `json:"arguments"`
++}
++
++type toolDef struct {
++	Type     string      `json:"type"`
++	Function functionDef `json:"function"`
++}
++
++type functionDef struct {
++	Name        string         `json:"name"`
++	Description string         `json:"description,omitempty"`
++	Parameters  map[string]any `json:"parameters"`
++}
++
++type chatResponse struct {
++	Choices []struct {
++		Message      chatMessage `json:"message"`
++		FinishReason string      `json:"finish_reason"`
++	} `json:"choices"`
++	Usage *struct {
++		PromptTokens            int `json:"prompt_tokens"`
++		CompletionTokens        int `json:"completion_tokens"`
++		CompletionTokensDetails *struct {
++			ReasoningTokens int `json:"reasoning_tokens"`
++		} `json:"completion_tokens_details"`
++	} `json:"usage"`
++	Error *struct {
++		Message string `json:"message"`
++	} `json:"error"`
++}
++
++func str(s string) *string { return &s }
++
++// ToMessages converts aflow history to chat messages. Exported for tests.
++func ToMessages(cfg *backend.GenerateConfig, history []*backend.Message, dropReasoning bool) []chatMessage {
++	var msgs []chatMessage
++	if cfg != nil && cfg.SystemInstruction != nil {
++		if text := joinText(cfg.SystemInstruction.Parts, false); text != "" {
++			msgs = append(msgs, chatMessage{Role: "system", Content: str(text)})
++		}
++	}
++	// IDs: aflow passes through provider IDs; synthesize stable ones if a call has none and
++	// match the following responses by order.
++	var pendingIDs []string
++	for mi, m := range history {
++		if m.Role == backend.RoleModel {
++			cm := chatMessage{Role: "assistant"}
++			text := joinText(m.Parts, false)
++			if !dropReasoning {
++				cm.ReasoningContent = joinText(m.Parts, true)
++			}
++			pendingIDs = nil
++			for pi, part := range m.Parts {
++				if part.FunctionCall == nil {
++					continue
++				}
++				id := part.FunctionCall.ID
++				if id == "" {
++					id = fmt.Sprintf("call_%d_%d", mi, pi)
++				}
++				pendingIDs = append(pendingIDs, id)
++				args, err := json.Marshal(part.FunctionCall.Args)
++				if err != nil || part.FunctionCall.Args == nil {
++					args = []byte("{}")
++				}
++				cm.ToolCalls = append(cm.ToolCalls, toolCall{ID: id, Type: "function",
++					Function: functionCall{Name: part.FunctionCall.Name, Arguments: string(args)}})
++			}
++			cm.Content = str(text)
++			msgs = append(msgs, cm)
++			continue
++		}
++		// User turn: tool results first (they must directly follow the assistant tool_calls), then text.
++		ri := 0
++		for _, part := range m.Parts {
++			if part.FunctionResponse == nil {
++				continue
++			}
++			id := part.FunctionResponse.ID
++			if id == "" && ri < len(pendingIDs) {
++				id = pendingIDs[ri]
++			}
++			ri++
++			body, err := json.Marshal(part.FunctionResponse.Response)
++			if err != nil {
++				body = []byte(fmt.Sprintf("%q", fmt.Sprint(part.FunctionResponse.Response)))
++			}
++			msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: id, Name: part.FunctionResponse.Name,
++				Content: str(string(body))})
++		}
++		if text := joinText(m.Parts, false); text != "" {
++			msgs = append(msgs, chatMessage{Role: "user", Content: str(text)})
++		}
++	}
++	return msgs
++}
++
++func joinText(parts []backend.Part, thoughts bool) string {
++	var sb strings.Builder
++	for _, p := range parts {
++		if p.FunctionCall != nil || p.FunctionResponse != nil || p.Thought != thoughts || p.Text == "" {
++			continue
++		}
++		if sb.Len() > 0 {
++			sb.WriteString("\n")
++		}
++		sb.WriteString(p.Text)
++	}
++	return sb.String()
++}
++
++// ToTools converts function declarations. Exported for tests.
++func ToTools(cfg *backend.GenerateConfig) ([]toolDef, error) {
++	if cfg == nil {
++		return nil, nil
++	}
++	var tools []toolDef
++	for _, t := range cfg.Tools {
++		for _, fd := range t.FunctionDeclarations {
++			params := map[string]any{}
++			if fd.ParametersJSONSchema != nil {
++				data, err := json.Marshal(fd.ParametersJSONSchema)
++				if err != nil {
++					return nil, fmt.Errorf("tool %v: %w", fd.Name, err)
++				}
++				if err := json.Unmarshal(data, &params); err != nil {
++					return nil, fmt.Errorf("tool %v: %w", fd.Name, err)
++				}
++			}
++			sanitizeSchema(params)
++			if _, ok := params["type"]; !ok {
++				params["type"] = "object"
++			}
++			if _, ok := params["properties"]; !ok {
++				params["properties"] = map[string]any{}
++			}
++			tools = append(tools, toolDef{Type: "function",
++				Function: functionDef{Name: fd.Name, Description: fd.Description, Parameters: params}})
++		}
++	}
++	return tools, nil
++}
++
++// sanitizeSchema drops meta keywords some OpenAI-compatible servers reject.
++func sanitizeSchema(v any) {
++	switch x := v.(type) {
++	case map[string]any:
++		delete(x, "$schema")
++		delete(x, "$id")
++		for _, val := range x {
++			sanitizeSchema(val)
++		}
++	case []any:
++		for _, val := range x {
++			sanitizeSchema(val)
++		}
++	}
++}
++
++func (c *client) GenerateContent(ctx context.Context, model string, cfg *backend.GenerateConfig,
++	history []*backend.Message) (*backend.GenerateResponse, error) {
++	tools, err := ToTools(cfg)
++	if err != nil {
++		return nil, err
++	}
++	body := map[string]any{
++		"model":    model,
++		"messages": ToMessages(cfg, history, c.p.cfg.DropReasoning),
++	}
++	if len(tools) > 0 {
++		body["tools"] = tools
++	}
++	if c.p.cfg.MaxTokens > 0 {
++		body["max_tokens"] = c.p.cfg.MaxTokens
++	}
++	for k, v := range c.p.cfg.ExtraBody {
++		body[k] = v
++	}
++	data, err := json.Marshal(body)
++	if err != nil {
++		return nil, err
++	}
++	timedCtx, cancel := context.WithTimeout(ctx, c.p.cfg.RequestTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(timedCtx, "POST",
++		strings.TrimRight(c.p.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(data))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+c.key)
++	resp, err := c.p.cfg.HTTPClient.Do(req)
++	if err != nil {
++		if ctx.Err() == nil {
++			// Hung or broken connection while the workflow is alive: retry like the Gemini backend.
++			return nil, &backend.RetryError{Delay: time.Second, IsExponential: true, Err: err}
++		}
++		return nil, err
++	}
++	defer resp.Body.Close()
++	raw, err := io.ReadAll(resp.Body)
++	if err != nil {
++		return nil, &backend.RetryError{Delay: time.Second, IsExponential: true, Err: err}
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, parseHTTPError(resp.StatusCode, raw)
++	}
++	var cr chatResponse
++	if err := json.Unmarshal(raw, &cr); err != nil {
++		return nil, &backend.RetryError{Delay: time.Second, IsExponential: true,
++			Err: fmt.Errorf("bad response JSON: %w", err)}
++	}
++	return FromResponse(&cr)
++}
++
++func parseHTTPError(code int, raw []byte) error {
++	msg := string(raw)
++	if len(msg) > 2000 {
++		msg = msg[:2000]
++	}
++	err := fmt.Errorf("HTTP %d: %s", code, msg)
++	low := strings.ToLower(msg)
++	switch {
++	case code == 429:
++		return &backend.RetryError{Delay: 5 * time.Second, IsExponential: true, Err: err}
++	case code >= 500 || code == 408 || code == 409:
++		return &backend.RetryError{Delay: time.Second, IsExponential: true, Err: err}
++	case code == 400 && (strings.Contains(low, "context length") || strings.Contains(low, "maximum context") ||
++		strings.Contains(low, "too many tokens") || strings.Contains(low, "context_length_exceeded")):
++		return &backend.InputTokenOverflowError{Err: err}
++	case code == 400 && strings.Contains(low, "content_filter"):
++		return &backend.BlockedError{Err: err}
++	}
++	return err
++}
++
++// FromResponse converts a chat completion to an aflow response. Exported for tests.
++func FromResponse(cr *chatResponse) (*backend.GenerateResponse, error) {
++	if cr.Error != nil {
++		return nil, fmt.Errorf("API error: %v", cr.Error.Message)
++	}
++	if len(cr.Choices) == 0 {
++		return nil, &backend.RetryError{Err: errors.New("empty model response")}
++	}
++	ch := cr.Choices[0]
++	res := &backend.GenerateResponse{}
++	if cr.Usage != nil {
++		reasoning := 0
++		if cr.Usage.CompletionTokensDetails != nil {
++			reasoning = cr.Usage.CompletionTokensDetails.ReasoningTokens
++		}
++		res.UsageMetadata = &backend.UsageMetadata{
++			InputTokens:          cr.Usage.PromptTokens,
++			OutputTokens:         max(0, cr.Usage.CompletionTokens-reasoning),
++			OutputThoughtsTokens: reasoning,
++		}
++	}
++	if ch.FinishReason == "length" {
++		return nil, &backend.OutputTokenOverflowError{Err: errors.New("finish_reason=length")}
++	}
++	if ch.FinishReason == "content_filter" {
++		return nil, &backend.BlockedError{Err: errors.New("finish_reason=content_filter")}
++	}
++	if ch.Message.ReasoningContent != "" {
++		res.Parts = append(res.Parts, backend.Part{Text: ch.Message.ReasoningContent, Thought: true})
++	}
++	if ch.Message.Content != nil && *ch.Message.Content != "" {
++		res.Parts = append(res.Parts, backend.Part{Text: *ch.Message.Content})
++	}
++	for i, tc := range ch.Message.ToolCalls {
++		args := map[string]any{}
++		if strings.TrimSpace(tc.Function.Arguments) != "" {
++			if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
++				// Malformed arguments: let aflow retry the generation (like MALFORMED_FUNCTION_CALL).
++				return nil, &backend.RetryError{Err: fmt.Errorf("malformed tool arguments for %v: %w",
++					tc.Function.Name, err)}
++			}
++		}
++		id := tc.ID
++		if id == "" {
++			id = fmt.Sprintf("call_resp_%d", i)
++		}
++		res.Parts = append(res.Parts, backend.Part{FunctionCall: &backend.FunctionCall{
++			ID: id, Name: tc.Function.Name, Args: args}})
++	}
++	hasOutput := false
++	for _, p := range res.Parts {
++		if !p.Thought {
++			hasOutput = true
++		}
++	}
++	if !hasOutput {
++		return nil, &backend.RetryError{Err: fmt.Errorf("no output (finish_reason=%v)", ch.FinishReason)}
++	}
++	return res, nil
++}
+diff --git a/pkg/aflow/backend/openai/openai_test.go b/pkg/aflow/backend/openai/openai_test.go
+new file mode 100644
+index 000000000..42d7f1605
+--- /dev/null
++++ b/pkg/aflow/backend/openai/openai_test.go
+@@ -0,0 +1,132 @@
++// Copyright 2026 syzkaller project authors. All rights reserved.
++// Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
++
++package openai
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/google/jsonschema-go/jsonschema"
++	"github.com/google/syzkaller/pkg/aflow/backend"
++)
++
++func TestRoundTrip(t *testing.T) {
++	var got []map[string]any
++	replies := []string{
++		`{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"think",
++		  "tool_calls":[{"id":"c1","type":"function","function":{"name":"grep","arguments":"{\"q\":\"x\"}"}}]},
++		  "finish_reason":"tool_calls"}],
++		  "usage":{"prompt_tokens":100,"completion_tokens":30,"completion_tokens_details":{"reasoning_tokens":20}}}`,
++		`{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
++		  "usage":{"prompt_tokens":150,"completion_tokens":5}}`,
++	}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/chat/completions" || r.Header.Get("Authorization") != "Bearer k" {
++			t.Errorf("bad request %v %v", r.URL.Path, r.Header.Get("Authorization"))
++		}
++		body, _ := io.ReadAll(r.Body)
++		var m map[string]any
++		if err := json.Unmarshal(body, &m); err != nil {
++			t.Fatal(err)
++		}
++		got = append(got, m)
++		io.WriteString(w, replies[len(got)-1])
++	}))
++	defer srv.Close()
++	p, err := NewProvider(Config{BaseURL: srv.URL, APIKeys: []string{"k"}, Model: "deepseek-x",
++		ExtraBody: map[string]any{"temperature": 0.5}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if m := p.ResolveModels(backend.CoreModel); len(m) != 1 || m[0] != "deepseek-x" {
++		t.Fatalf("models %v", m)
++	}
++	c, _ := p.Client(context.Background())
++	cfg := &backend.GenerateConfig{
++		SystemInstruction: &backend.Message{Parts: []backend.Part{{Text: "sys"}}},
++		Tools: []*backend.Tool{{FunctionDeclarations: []*backend.FunctionDeclaration{{
++			Name: "grep", Description: "search",
++			ParametersJSONSchema: &jsonschema.Schema{Schema: "https://json-schema.org/draft/2020-12/schema",
++				Type: "object", Properties: map[string]*jsonschema.Schema{"q": {Type: "string"}}},
++		}}}},
++	}
++	history := []*backend.Message{{Role: backend.RoleUser, Parts: []backend.Part{{Text: "hello"}}}}
++	resp, err := c.GenerateContent(context.Background(), "deepseek-x", cfg, history)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(resp.Parts) != 2 || !resp.Parts[0].Thought || resp.Parts[1].FunctionCall == nil ||
++		resp.Parts[1].FunctionCall.Args["q"] != "x" || resp.Parts[1].FunctionCall.ID != "c1" {
++		t.Fatalf("parts %+v", resp.Parts)
++	}
++	if u := resp.UsageMetadata; u.InputTokens != 100 || u.OutputTokens != 10 || u.OutputThoughtsTokens != 20 {
++		t.Fatalf("usage %+v", u)
++	}
++	req0 := got[0]
++	if req0["temperature"] != 0.5 || req0["model"] != "deepseek-x" {
++		t.Fatalf("body %v", req0)
++	}
++	tool := req0["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
++	if _, ok := tool["parameters"].(map[string]any)["$schema"]; ok {
++		t.Fatalf("$schema not stripped: %v", tool)
++	}
++	// Second turn: model reply + tool response (IDs must line up, reasoning sent back).
++	history = append(history,
++		&backend.Message{Role: backend.RoleModel, Parts: resp.Parts},
++		&backend.Message{Role: backend.RoleUser, Parts: []backend.Part{{FunctionResponse: &backend.FunctionResponse{
++			ID: "c1", Name: "grep", Response: map[string]any{"out": "match"}}}}})
++	resp, err = c.GenerateContent(context.Background(), "deepseek-x", cfg, history)
++	if err != nil || resp.Parts[0].Text != "done" {
++		t.Fatalf("%v %+v", err, resp)
++	}
++	msgs := got[1]["messages"].([]any)
++	if len(msgs) != 4 {
++		t.Fatalf("messages %v", msgs)
++	}
++	asst := msgs[2].(map[string]any)
++	if asst["reasoning_content"] != "think" || asst["tool_calls"].([]any)[0].(map[string]any)["id"] != "c1" {
++		t.Fatalf("assistant %v", asst)
++	}
++	toolMsg := msgs[3].(map[string]any)
++	if toolMsg["role"] != "tool" || toolMsg["tool_call_id"] != "c1" || toolMsg["content"] != `{"out":"match"}` {
++		t.Fatalf("tool %v", toolMsg)
++	}
++}
++
++func TestMissingIDsAndErrors(t *testing.T) {
++	history := []*backend.Message{
++		{Role: backend.RoleUser, Parts: []backend.Part{{Text: "q"}}},
++		{Role: backend.RoleModel, Parts: []backend.Part{
++			{FunctionCall: &backend.FunctionCall{Name: "a"}}, {FunctionCall: &backend.FunctionCall{Name: "b"}}}},
++		{Role: backend.RoleUser, Parts: []backend.Part{
++			{FunctionResponse: &backend.FunctionResponse{Name: "a"}},
++			{FunctionResponse: &backend.FunctionResponse{Name: "b"}}, {Text: "go on"}}},
++	}
++	msgs := ToMessages(nil, history, true)
++	if len(msgs) != 5 || msgs[2].ToolCallID != msgs[1].ToolCalls[0].ID || msgs[3].ToolCallID != msgs[1].ToolCalls[1].ID ||
++		msgs[4].Role != "user" || msgs[1].ReasoningContent != "" {
++		t.Fatalf("%+v", msgs)
++	}
++	var retry *backend.RetryError
++	if !errors.As(parseHTTPError(429, []byte("rate")), &retry) {
++		t.Fatal("429 not retryable")
++	}
++	var over *backend.InputTokenOverflowError
++	if !errors.As(parseHTTPError(400, []byte(`{"error":{"message":"maximum context length is 128k"}}`)), &over) {
++		t.Fatal("context overflow not detected")
++	}
++	var outOver *backend.OutputTokenOverflowError
++	_, err := FromResponse(&chatResponse{Choices: []struct {
++		Message      chatMessage `json:"message"`
++		FinishReason string      `json:"finish_reason"`
++	}{{FinishReason: "length"}}})
++	if !errors.As(err, &outOver) {
++		t.Fatalf("length not detected: %v", err)
++	}
++}
+diff --git a/tools/syz-aflow/openai.go b/tools/syz-aflow/openai.go
+new file mode 100644
+index 000000000..70f394b35
+--- /dev/null
++++ b/tools/syz-aflow/openai.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 syzkaller project authors. All rights reserved.
++// Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
++
++package main
++
++import (
++	"cmp"
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"strconv"
++	"strings"
++
++	"github.com/google/syzkaller/pkg/aflow/backend"
++	"github.com/google/syzkaller/pkg/aflow/backend/openai"
++)
++
++// The "openai" provider talks to any OpenAI-compatible chat completion API (DeepSeek by default).
++// Environment:
++//
++//	OPENAI_BASE_URL       default https://api.deepseek.com
++//	OPENAI_API_KEY        or DEEPSEEK_API_KEY; several keys may be given one per line
++//	OPENAI_MAX_TOKENS     optional max_tokens
++//	OPENAI_EXTRA_BODY     optional JSON object merged into each request
++//	OPENAI_DROP_REASONING set to 1 to not send reasoning_content back
++func init() {
++	RegisterProvider("openai", func(ctx context.Context, model string) (backend.Provider, error) {
++		var keys []string
++		for _, k := range strings.Split(cmp.Or(os.Getenv("OPENAI_API_KEY"), os.Getenv("DEEPSEEK_API_KEY")), "\n") {
++			if k = strings.TrimSpace(k); k != "" {
++				keys = append(keys, k)
++			}
++		}
++		if len(keys) == 0 {
++			return nil, fmt.Errorf("openai provider requires OPENAI_API_KEY or DEEPSEEK_API_KEY")
++		}
++		cfg := openai.Config{
++			BaseURL:       cmp.Or(os.Getenv("OPENAI_BASE_URL"), "https://api.deepseek.com"),
++			APIKeys:       keys,
++			Model:         model,
++			DropReasoning: os.Getenv("OPENAI_DROP_REASONING") == "1",
++		}
++		if v := os.Getenv("OPENAI_MAX_TOKENS"); v != "" {
++			n, err := strconv.Atoi(v)
++			if err != nil {
++				return nil, fmt.Errorf("bad OPENAI_MAX_TOKENS: %w", err)
++			}
++			cfg.MaxTokens = n
++		}
++		if v := os.Getenv("OPENAI_EXTRA_BODY"); v != "" {
++			if err := json.Unmarshal([]byte(v), &cfg.ExtraBody); err != nil {
++				return nil, fmt.Errorf("bad OPENAI_EXTRA_BODY: %w", err)
++			}
++		}
++		return openai.NewProvider(cfg)
++	})
++}

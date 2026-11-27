@@ -1,10 +1,11 @@
-# Copy to configs/experiment.yaml and fill in the paths.  Run `ifz check-env -c configs/experiment.yaml`.
+# Experiment config for the ImplicitFuzz-dev server (linux-6.1 KASAN+KCOV, initramfs guest, local KVM).
+# Copy to configs/experiment.yaml, check every path marked CHECK, then `ifz check-env -c configs/experiment.yaml`.
+# Paths below are taken from ImplicitFuzz-dev/versions.json (server profile) and make_fuzz_configs.py.
 #
-# Resource plan for 6 VMs / 24 h:
-#   ft (free-text handoff)   : VMs 0,1     <- this framework
-#   st (structured handoff)  : VMs 2,3     <- this framework
-#   seedgen (upstream)       : 2 VMs booted by syz-aflow itself (-parallel 2, VM.count = 1 in base_input)
-# 20 targets x 3 reps = 60 tasks per arm on 2 VMs in 24 h  ->  ~45 min per task.
+# Resource plan (6 guests at a time):
+#   ft  (free-text handoff)  : guests 0,1   launched by this framework (backend: qemu)
+#   st  (structured handoff) : guests 2,3   launched by this framework
+#   seedgen (upstream)       : 2 guests launched by syz-aflow itself (-parallel 2, VM.count = 1)
 
 experiment:
   name: cscwd27
@@ -16,21 +17,21 @@ experiment:
   reverify_runs: 3
   extraction_parallel: 6
 
-llm:
-  # Same model as syz-aflow (Gemini) via Google's OpenAI-compatible endpoint.
-  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
-  api_key_env: GEMINI_API_KEY
-  model: gemini-2.5-pro
-  temperature: null          # provider default (same as syz-aflow)
+llm:                          # same model for ft, st and seedgen
+  base_url: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY
+  model: deepseek-v4-pro      # CHECK: the model id you use (scripts/l0_generate.py uses deepseek-v4-pro)
+  temperature: null
   max_output_tokens: 8192
   concurrency: 8
-  # Omission judges. Prefer ANOTHER vendor's model (self-preference bias), e.g. an OpenAI-compatible endpoint:
-  judge_model: ""            # "" = same as model
-  judge_base_url: ""         # "" = same as base_url
-  judge_api_key_env: ""      # "" = same as api_key_env
+  extra_body: {}              # e.g. thinking switches of your DeepSeek model
+  # Omission judges: preferably ANOTHER vendor (OpenAI-compatible endpoint). "" = same as above.
+  judge_model: ""
+  judge_base_url: ""
+  judge_api_key_env: ""
 
-budget:                      # identical for every arm; seedgen gets tokens_per_task via -token-limit
-  tokens_per_task: 1000000
+budget:                       # identical for every arm; seedgen gets tokens_per_task via -token-limit
+  tokens_per_task: 1500000    # DeepSeek is cheap; lower it if needed (all arms together)
   executions_per_task: 60
   parse_errors_per_task: 80
   wall_seconds_per_task: 2700
@@ -38,44 +39,62 @@ budget:                      # identical for every arm; seedgen gets tokens_per_
   extractor_max_iterations: 60
   generator_max_iterations: 150
   tool_output_max_chars: 12000
-  context_soft_limit_tokens: 250000
+  context_soft_limit_tokens: 100000   # CHECK: keep well below the model's context window
 
 kernel:
-  src: /path/to/linux            # same commit as KernelCommit in seedgen base_input
-  vmlinux: /path/to/linux/vmlinux
-  config: /path/to/linux/.config
-  addr2line: addr2line           # or llvm-addr2line (faster on big vmlinux)
+  src: /home/xujunru/linux-6.1
+  vmlinux: /home/xujunru/linux-6.1/vmlinux         # CHECK: vmlinux of the SAME KASAN bzImage the guests boot
+  config: /home/xujunru/linux-6.1/.config          # CHECK: needs KCOV, DEBUG_INFO, DEBUG_INFO_BTF, KPROBES, BPF_SYSCALL
+  addr2line: addr2line
 
 syzkaller:
-  dir: /path/to/syzkaller
+  dir: /home/xujunru/syzkaller-d30566576f/syzkaller
 
 vm:
-  instances:
-    - {name: vm0, host: localhost, port: 10021, user: root, key: /path/to/bullseye.id_rsa}
-    - {name: vm1, host: localhost, port: 10022, user: root, key: /path/to/bullseye.id_rsa}
-    - {name: vm2, host: localhost, port: 10023, user: root, key: /path/to/bullseye.id_rsa}
-    - {name: vm3, host: localhost, port: 10024, user: root, key: /path/to/bullseye.id_rsa}
+  backend: qemu
+  count: 4
   arm_vms:
     ft: [0, 1]
     st: [2, 3]
+  qemu:
+    # The KVM-guarded launcher used for syz-manager (runs tools/replay/kvm-preflight.sh before each boot).
+    bin: /home/xujunru/p1-loop-l0-20261112/bin/qemu-kvm-guarded          # CHECK
+    env: {QEMU_REAL: /usr/libexec/qemu-kvm, QEMU_MAX_S: "7200"}          # CHECK
+    kernel: /home/xujunru/p1-loop-l0-20261112/kernel/bzImage
+    initrd: /home/xujunru/p1-loop-l0-20261112/guest/initramfs.cpio.gz    # the syz-manager guest (runs sshd)
+    append: "console=ttyS0 nokaslr"
+    mem: 4096
+    smp: 2
+    accel: kvm
+    netdev: e1000             # if your qemu-kvm build lacks e1000, use virtio-net-pci
+    base_port: 10021
+    ssh_key: /home/xujunru/p1-loop-l0-20261112/guest/id_ed25519          # CHECK
+    workdir: /tmp/ifz-qemu
+    provision:                # copied into every freshly booted guest
+      /root/syz-execprog: /home/xujunru/syzkaller-d30566576f/syzkaller/bin/linux_amd64/syz-execprog
+      /root/syz-executor: /home/xujunru/syzkaller-d30566576f/syzkaller/bin/linux_amd64/syz-executor
+      /root/bpftrace: /home/xujunru/tools/bpftrace     # CHECK: a STATIC bpftrace binary (busybox guest)
+  remote_shell: sh
   remote_dir: /root/ifz
   execprog: /root/syz-execprog
   executor: /root/syz-executor
-  bpftrace: /usr/bin/bpftrace
+  bpftrace: /root/bpftrace
   bpftrace_args: ["-B", "line"]
   execprog_args: ["-sandbox=none", "-procs=1", "-repeat=1", "-threaded=false", "-dedupcover", "-vv=1"]
-  exec_timeout: 90
+  exec_timeout: 60
   probe_attach_timeout: 30
-  restart_cmd: "bash scripts/vm.sh restart {index}"
   restart_between_tasks: true
-  boot_wait: 180
+  boot_wait: 150
 
 seedgen:
-  syz_aflow: /path/to/syzkaller/syz-aflow
-  syz_env: ""                    # e.g. /path/to/syzkaller/tools/syz-env if you run it inside syz-env
+  syz_aflow: /home/xujunru/syzkaller-d30566576f/syzkaller/syz-aflow   # rebuilt with patches/syzkaller-d305-openai-provider.patch
+  syz_env: ""
+  provider: openai            # DeepSeek via the OpenAI-compatible adapter; key/base_url taken from llm:
   base_input: configs/seedgen_base.json
-  shared_workdir: /path/to/your/existing/syz-aflow/workdir   # already has the kernel build cached
+  shared_workdir: ""          # an existing syz-aflow workdir with this kernel already built ("" = rep0 builds it)
   parallel: 2
-  token_limit: 0                 # 0 = budget.tokens_per_task
-  model: ""                      # "" = llm.model
+  token_limit: 0              # 0 = budget.tokens_per_task
+  model: ""                   # "" = llm.model
+  env:
+    SYZ_AFLOW_SSHKEY: /home/xujunru/p1-loop-l0-20261112/guest/id_ed25519   # initramfs guest only accepts this key
   extra_args: []

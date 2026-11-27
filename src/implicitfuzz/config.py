@@ -19,9 +19,10 @@ ARM_SEEDGEN = "seedgen"          # upstream syzkaller seedgen (external baseline
 
 @dataclass
 class LLMConfig:
-    base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    api_key_env: str = "GEMINI_API_KEY"
-    model: str = "gemini-2.5-pro"
+    # OpenAI-compatible endpoint. Default: DeepSeek (also used for SeedGen via `-provider openai`).
+    base_url: str = "https://api.deepseek.com"
+    api_key_env: str = "DEEPSEEK_API_KEY"
+    model: str = "deepseek-v4-pro"
     temperature: float | None = None       # None = provider default
     max_output_tokens: int = 8192
     request_timeout: int = 600
@@ -72,7 +73,36 @@ class VMInstance:
 
 
 @dataclass
+class QemuConfig:
+    """Guests launched by the framework itself (backend: qemu), e.g. the initramfs guest of ImplicitFuzz-dev.
+
+    The guest must run sshd for `ssh_key` (the syz-manager initramfs guest does)."""
+    bin: str = "qemu-system-x86_64"        # or the KVM-guarded wrapper used for syz-manager
+    env: dict = field(default_factory=dict)  # extra environment for bin (e.g. QEMU_REAL for the wrapper)
+    kernel: str = ""                       # bzImage
+    initrd: str = ""                       # initramfs.cpio.gz (with sshd)
+    image: str = ""                        # optional disk image (instead of / in addition to initrd)
+    append: str = "console=ttyS0 nokaslr"
+    mem: int = 4096
+    smp: int = 2
+    accel: str = "kvm"                     # kvm | tcg
+    netdev: str = "e1000"
+    extra_args: list[str] = field(default_factory=list)
+    base_port: int = 10021                 # ssh port of guest i = base_port + i
+    ssh_key: str = ""
+    preflight: str = ""                    # optional script run before each launch (e.g. kvm-preflight.sh)
+    workdir: str = "/tmp/ifz-qemu"         # console logs
+    # Host files copied into each freshly booted guest (guest path -> host path), e.g.
+    # {"/root/syz-execprog": ".../bin/linux_amd64/syz-execprog", "/root/syz-executor": ..., "/root/bpftrace": ...}
+    provision: dict = field(default_factory=dict)
+
+
+@dataclass
 class VMConfig:
+    backend: str = "ssh"                   # ssh: pre-started VMs in `instances`; qemu: launched per `qemu`
+    count: int = 0                         # qemu backend: number of guests (indices 0..count-1)
+    qemu: QemuConfig = field(default_factory=QemuConfig)
+    remote_shell: str = "sh"               # shell that runs the per-execution script in the guest
     instances: list[VMInstance] = field(default_factory=list)
     # arm -> list of instance indices reserved for that arm
     arm_vms: dict[str, list[int]] = field(default_factory=dict)
@@ -106,6 +136,8 @@ class SeedGenConfig:
     parallel: int = 2
     token_limit: int = 0                   # 0 -> budget.tokens_per_task
     model: str = ""                        # "" -> llm.model
+    provider: str = "openai"               # needs patches/syzkaller-d305-openai-provider.patch (DeepSeek)
+    env: dict = field(default_factory=dict)  # extra env for syz-aflow, e.g. {"SYZ_AFLOW_SSHKEY": "..."}
     extra_args: list[str] = field(default_factory=list)
 
 
@@ -167,7 +199,7 @@ def _build(cls, data: Any):
 _SECTIONS = {
     "ExperimentConfig": ExperimentConfig, "LLMConfig": LLMConfig, "BudgetConfig": BudgetConfig,
     "KernelConfig": KernelConfig, "SyzkallerConfig": SyzkallerConfig, "VMConfig": VMConfig,
-    "SeedGenConfig": SeedGenConfig,
+    "SeedGenConfig": SeedGenConfig, "QemuConfig": QemuConfig,
 }
 
 
