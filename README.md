@@ -22,7 +22,7 @@ ifz run -c configs/experiment.yaml --hours 24
 ifz seedgen prepare|run|collect -c configs/experiment.yaml
 ifz reverify -c configs/experiment.yaml
 ifz analyze -c configs/experiment.yaml --audit
-ifz repair select|run -c configs/experiment.yaml   # counterfactual: restore lost constraints vs plain re-run
+ifz repair select|freeze|run -c configs/experiment.yaml   # reviewed plan and paired retries; see docs/OFFLINE_EVIDENCE.md
 ifz analyze -c configs/experiment.yaml --audit-score runs/<exp>/analysis/audit_sample.csv
 ```
 Experiment design and runbook (Chinese): [docs/EXPERIMENT.md](docs/EXPERIMENT.md);

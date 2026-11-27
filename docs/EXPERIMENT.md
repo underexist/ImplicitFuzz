@@ -72,7 +72,7 @@ Extractor ──(交接①)──> Generator ──run_program──> VM(syz-exe
 - 共同记录完整表达，交接为 absent，计入有出处的交接损耗。partial 单列为部分保留。以共同记录中有完整出处的正确约束数作分母；两种交接都漏掉的条目也保留。
 - 共同记录完整可查，某条正确约束只在分叉后首次可定位，报告首次出现的位置。共同记录不完整时保留未知。参考集内未经证实的断言单列，不能作为补回材料。
 - RQ3 只在执行证据能判定约束是否被违反的记录上计算关联，并报告不可判定数。同一目标和运行中的多条约束共享上下文，按目标和运行展示计数，避免将每条约束解释为一次独立实验。
-- RQ4 候选限于原 FT 种子确认无效、且至少一条正确约束在共同记录中完整表达、在 FT 中完全缺失的任务。对候选逐条核查出处，可覆盖人工金标准子集之外的目标。按既有预注册排序和最多 12 对的上限选择；报告候选数、入选数及 ST 成功优先的选择方式。合格数为零时报告零，不计算救回率。
+- RQ4 候选限于原 FT 种子确认无效、且至少一条正确约束在共同记录中完整表达、在 FT 中完全缺失的任务。对候选逐条核查出处并标注必要条件、可替代做法或未定。只含必要条件的配对用于主表，做法和混合配对分列。按既有预注册排序和最多 12 对的上限选择；报告候选数、入选数及 ST 成功优先的选择方式。合格数为零时报告零，不计算救回率。
 - 每对共享原始 FT 笔记、模型、工具和重试预算，只在补回组附上冻结的缺失约束。以任务是否获得确认有效种子作二元结局，列出仅补回成功、仅原样成功、双方成功、双方均未获确认成功四格。净增益为前两格之差除以完成配对数。另列其中的未知及未产出、超时，并报告未完成配对。配对结果只外推到所选失败任务。
 
 ## 4. 预注册：实验开始前就定下来
@@ -120,7 +120,7 @@ ifz facts-targets --facts $DEV/data/facts/io_uring.yaml $DEV/data/facts/file.yam
 ```
 - 每个有状态事实的操作会生成一个**禁用状态**的草稿（当前事实库共 57 个），按已重放验证的事实数排序，并从
   `states.yaml` 拿到状态含义和字段。对每个要保留的目标：
-  1. 把 `line` 从守卫行移到守卫之后**成功路径**的第一行；
+  1. 依据测试意图选择目标行，固定源码版本、对象和判定时刻。预注册到达该行是否蕴含所要求的状态（yes/no/uncertain）及理由；保留各类目标，按层报告。
   2. 核对 `function`，写探针（`attach`、`record`、`predicate`；字段提示已经写在草稿里）；
   3. 删掉 `disabled: true`，复制到 `targets/targets.yaml`，再用 `ifz probe-test` 跑一个手写种子确认。
 - 只依赖 `fd.open` 的操作（close、dup 这类）太简单，建议去掉。io_uring 里依赖注册表、ring 状态或模式参数的操作
@@ -164,12 +164,19 @@ ifz reverify -c configs/experiment.yaml
 ifz analyze  -c configs/experiment.yaml --audit      # 同时导出 analysis/audit_sample.csv
 
 # ③ 补回实验（约 4 小时，4 个客体）：按第 3 节核实出处及失败标签，选至多 12 对，ftr/ftx 配对交错进行
-ifz repair select -c configs/experiment.yaml --max 12
+ifz analyze -c configs/experiment.yaml --evidence-only
+# 按 OFFLINE_EVIDENCE.md 复核主实验，冻结 targets/strata.json 和人工复核表。
+ifz analyze -c configs/experiment.yaml --evidence-reviews pre-repair.json --target-strata targets/strata.json
+# select 只输出旧判据下的草案，可直接从 FT/ST 同口径复核结果人工编制 approved.json。
+ifz repair select -c configs/experiment.yaml
+ifz repair freeze -c configs/experiment.yaml --plan approved.json --evidence-reviews pre-repair.json
 ifz repair run    -c configs/experiment.yaml --vms 0,1,2,3
 ifz reverify      -c configs/experiment.yaml          # 只会复核新增的 ftr/ftx 种子
 
 # ④ 人工核验：在等待 ③ 的时候填写 audit_sample.csv 的 human 列（full/partial/absent），然后
 ifz analyze -c configs/experiment.yaml --audit-score runs/cscwd27/analysis/audit_sample.csv
+# post-repair.json 包含原始审核及补回两组复核；主终点与检验取同一份离线汇总。
+ifz analyze -c configs/experiment.yaml --evidence-reviews post-repair.json --target-strata targets/strata.json
 # 评判结果有缓存，重复运行不会重复花钱
 ```
 
@@ -191,7 +198,7 @@ tar czf results.tgz runs/cscwd27/{results,extraction,reverify,analysis,events,re
 
 | 输出 | 论文中的位置 |
 |---|---|
-| `analysis/REPORT.md` 表 1：有效种子率、PC 成功率、置信区间、McNemar 检验 | 表 1（RQ2） |
+| `analysis/evidence_summary.json` 的 arms、ft_st、ft_st_by_target_stratum 和 pc_reached_replays_by_state | 表 1（RQ2） |
 | 表 2：各类相对遗漏、长度控制、金标准校准及分叉前出处 | 表 2（RQ1） |
 | 表 3：P(违反 \| 缺失) 和 P(违反 \| 存在)；按缺失条数分组的有效率 | 表 3（RQ3） |
 | 表 4：补回与原样重试的配对四格、净增益、未知及未完成数 | 表 4（RQ4） |
@@ -199,7 +206,7 @@ tar czf results.tgz runs/cscwd27/{results,extraction,reverify,analysis,events,re
 | 评判可靠性（kappa）、验证器误判率 | 正文里写一句即可 |
 | `extraction/`、`programs/` 里的具体交接和执行记录 | 动机例子、交接损耗分类的实例 |
 
-新增的出处核验、对象归属和四格计数属于协议要求。第 6 节命令用于生成候选和基础数据，补回重试前应按第 3 节复核实际入选清单。使用现有脚本汇总前，应核对输出是否包含这些证据；缺少的项目按记录补核，无法追溯的保留未知。
+反馈前诊断使用首次送交 Verifier 的已记录执行，并同最终种子首次重放作单次观测比较。无归属证据记 unknown，详见 OFFLINE_EVIDENCE.md。该诊断不足以识别单个反馈环节的因果效应。第 6 节命令用于生成候选和基础数据，补回重试前应按第 3 节复核实际入选清单。使用现有脚本汇总前，应核对输出是否包含这些证据；缺少的项目按记录补核，无法追溯的保留未知。
 
 ## 8. 时间线（太平洋时间；截稿 11/30 AoE = 太平洋时间 12/1 凌晨 3:59）
 

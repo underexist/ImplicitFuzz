@@ -179,6 +179,37 @@ def dry_run(d: Path) -> None:
         p.write_text(json.dumps(rv))
     plan = repair.select(cfg, max_tasks=5)
     assert plan and all(it["restored_ids"] == ["R2"] for it in plan)
+    # Build a synthetic audit packet for the prospective-freeze path.
+    from hashlib import sha256
+    from .analysis.evidence import fingerprint
+    from .analysis.frozen_plan import freeze_plan
+    from .util import read_json, write_json
+    votes, constraints = [], []
+    for item in plan:
+        key = {"target": item["target"], "rep": item["rep"]}
+        stem = f"{item['target']}__rep{item['rep']}.json"
+        rv_path = cfg.out / "reverify" / ("ft__" + stem)
+        rv = read_json(rv_path)
+        ex_path = cfg.out / "extraction" / stem
+        ex = read_json(ex_path)
+        text = item["restored"][0]["text"]
+        ex["transcript"].append({"role": "assistant", "content": text})
+        write_json(ex_path, ex)
+        constraints.append(dict(key, constraint=text, correct=True, kind="necessary", kind_basis="fixture",
+                                source="documented", message=len(ex["transcript"]) - 1, quote=text,
+                                ft="absent", st="full", input_hash=fingerprint({k: ex[k] for k in ("transcript", "ft", "st")})))
+        for i, run in enumerate(rv["runs"]):
+            run.update(pc_hit=False, state_ok=False, goal_ok=False)
+            raw = f"dry-run fixture {stem}, run {i}: all calls missed".encode()
+            trace = cfg.out / f"mock-{stem}-{i}.txt"
+            trace.write_bytes(raw)
+            ref = dict(file=trace.name, line=1, quote="all calls missed", sha256=sha256(raw).hexdigest())
+            votes.append(dict(key, arm="ft", index=i, run_hash=fingerprint(run), label="miss",
+                              evidence=trace.name, all_candidates_excluded=True, exclusion_ref=ref))
+        write_json(rv_path, rv)
+    review_path = cfg.out / "mock-review.json"
+    write_json(review_path, dict(replays=votes, constraints=constraints))
+    freeze_plan(cfg.out, cfg.out / "repair/candidates.json", review_path)
     repair.run(cfg, llm, [FakeExecutor("fakeA", TARGET_PC), FakeExecutor("fakeB", TARGET_PC)], sym=sym)
     assert (cfg.out / "results" / "ftr__demo_listen__rep0.json").exists()
     prompt = json.loads((cfg.out / "transcripts" / "ftr__demo_listen__rep0.json").read_text())[1]["content"]

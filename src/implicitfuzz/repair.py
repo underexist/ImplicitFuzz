@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 
+from .analysis.frozen_plan import read_frozen_manifest
 from .generator import load_syntax_doc, run_generation, task_id
 from .runner import make_symbolizer
 from .targets import load_targets
@@ -33,7 +34,7 @@ def build_repaired_text(ft_text: str, restored: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def select(cfg, max_tasks: int = 12, include_partial: bool = False, seed: int = 0) -> list[dict]:
+def select(cfg, max_tasks: int | None = None, include_partial: bool = False, seed: int = 0) -> list[dict]:
     out = cfg.out
     picks = []
     for p in sorted((out / "analysis" / "omission").glob("*.json")):
@@ -56,15 +57,15 @@ def select(cfg, max_tasks: int = 12, include_partial: bool = False, seed: int = 
     # Prefer pairs where ST succeeded (the cases the paper explains), then the rest.
     picks.sort(key=lambda x: not x["st_valid"])
     picks = picks[:max_tasks]
-    write_json(out / "repair" / "plan.json", picks)
-    print(f"selected {len(picks)} FT failures for repair "
-          f"({sum(p['st_valid'] for p in picks)} with ST success) -> {out / 'repair' / 'plan.json'}")
+    write_json(out / "repair" / "candidates.json", picks)
+    print(f"drafted {len(picks)} candidates for review "
+          f"({sum(p['st_valid'] for p in picks)} with ST success) -> {out / 'repair' / 'candidates.json'}")
     return picks
 
 
 def run(cfg, llm, executors: list, hours: float | None = None, sym=None) -> None:
     out = cfg.out
-    plan = read_json(out / "repair" / "plan.json")
+    plan = read_frozen_manifest(out)["plan"]
     targets = {t.id: t for t in load_targets(cfg.experiment.targets)}
     sym = sym if sym is not None else make_symbolizer(cfg)
     syntax_doc = load_syntax_doc(cfg.syzkaller.dir)
@@ -95,6 +96,7 @@ def run(cfg, llm, executors: list, hours: float | None = None, sym=None) -> None
             if cfg.vm.restart_between_tasks and not first:
                 ex.restart()
             first = False
+            append_jsonl(status, {"t": iso(), "ev": "start", "arm": arm, "target": t.id, "rep": item["rep"]})
             try:
                 r = run_generation(cfg, llm, t, item["rep"], arm, ex_rec, ex, sym, out, syntax_doc)
                 append_jsonl(status, {"t": iso(), "ev": "done", "task": r["task"], "any_goal_ok": r["any_goal_ok"]})

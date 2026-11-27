@@ -313,9 +313,13 @@ def gold_summary(files) -> dict:
 def repair_summary(out: Path, rows) -> dict:
     """Paired comparison of the repair experiment (ftr: restored constraints, ftx: plain re-run)."""
     plan_p = out / "repair" / "plan.json"
-    if not plan_p.exists():
+    if (out / "repair/frozen.json").exists():
+        from .frozen_plan import read_frozen_manifest
+        plan = read_frozen_manifest(out)["plan"]
+    elif plan_p.exists():
+        plan = read_json(plan_p)
+    else:
         return {}
-    plan = read_json(plan_p)
     pairs = []
     for it in plan:
         a, b = rows.get(("ftr", it["target"], it["rep"])), rows.get(("ftx", it["target"], it["rep"]))

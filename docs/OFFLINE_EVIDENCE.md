@@ -1,34 +1,45 @@
-# 交接与状态证据的离线复算
+# 离线证据、目标分层和配对表
 
-在已归档的运行目录上执行。第一遍列出复核轮次、分叉前材料的指纹及缺证结果。第二遍带入人工核验记录。两遍均写入配置所指运行目录的 `analysis/evidence_summary.json`。原有 `analysis/REPORT.md` 采用整次执行口径。
+在配置指定的已归档运行目录上复算。无评审输入的命令只写 `analysis/evidence_index.json`。带评审输入的命令写 `analysis/evidence_summary.json`，保存实际使用的 review 和目标登记表的规范 JSON SHA-256。再次生成索引不影响正式结果。`REPORT.md` 使用旧整次执行口径。
 
 ```bash
 ifz analyze -c configs/experiment.yaml --evidence-only
-ifz analyze -c configs/experiment.yaml --evidence-reviews review.json
+ifz analyze -c configs/experiment.yaml --evidence-reviews review.json --target-strata targets/strata.json
 ```
 
-以下是填写格式，示例字符串需换成真实位置、引文和第一遍输出的指纹。索引从 0 起算。来自同一次调用、同一对象的判断须能回查到原始记录；调用名字相同或同一执行内出现过两个信号都不足以填写确认命中。评审时可由资料管理员分配盲号，锁定判断后再回填组别。
+**目标登记。** 在看 FT/ST 结果前冻结目标和源码依据。可直接提交独立 JSON，如下所示。未登记的历史目标单列为 unregistered。登记仅用于离线分析。
 
 ```json
-{
-  "constraints": [{
-    "target": "example", "rep": 0, "constraint": "所核对的完整约束文本",
-    "correct": true, "source": "documented", "message": 3,
-    "quote": "该消息中的原文", "ft": "absent", "st": "full",
-    "input_hash": "inputs 表中的指纹"
-  }],
-  "replays": [{
-    "arm": "ft", "target": "example", "rep": 0, "index": 0,
-    "run_hash": "replays 表中的指纹", "label": "hit",
-    "evidence": "记录名及两处可复查的位置",
-    "pc": {"call_instance": "调用实例标识", "object": "对象标识"},
-    "state": {"call_instance": "调用实例标识", "object": "对象标识"},
-    "at_registered_time": true
-  }]
-}
+{"toy": {"pc_implies_state": "no", "basis": "fixture.c:20 在对象的两种状态下都可执行"}}
 ```
 
-- `documented` 要求共同对话指定消息含有引文。引文是否蕴含完整约束、约束是否正确，由复核者判定。`not_located` 要求已核对完整共同记录并填 `complete_review: true`，其他情形记 `unknown`。两份交接各填 full、partial、absent 或 unknown。人工金标准中两组都没提到的条目也可以录入。计数只代表录入的约束。
-- 单轮 `miss` 需填写证据位置及 `all_candidates_excluded: true`。无法确认则留空整行或填 unknown。旧日志往往缺少把调用、对象和时刻连起来的证据。每个种子按原定三次复核投票。
-- 表中按启动记录或已落盘产物去重。仅已启动但无结果的任务列 incomplete。SeedGen 无逐任务启动清单时，其分母仅为能从现有档案识别的任务数。超时且没有最终程序记 timeout，有最终程序时按程序复核。未知、无产出、可观测的未完成任务都在分母内。
-- 补回表审核已归档的配对。原 FT 种子须为确认无效；计划中的每条补回文本须与人工核实的正确、有分叉前出处、FT 完全缺失的约束一致。文本匹配采用完整文本，语义相同但写法不同的条目须在审核材料中对齐原文。无合格完整配对时净增益为 null。四格里“均未确认成功”可包含未知，逐任务状态可回查。该复算不修改运行器的选样和反馈。
+**交接审阅。** 在 review.json 的 constraints 数组内，每行包含 target、rep、constraint、input_hash、correct，以及以下字段。input_hash 取索引的 inputs 表。先写判断，再解盲回填组名。
+
+| 字段 | 记录要求 |
+|---|---|
+| source | documented 要给出分叉前消息的零基 message 及逐字 quote。not_located 要确认 complete_review 为 true。无法定位或材料不完整时记 unknown。语义等价和正确性由人判断。 |
+| ft、st | 各填 full、partial、absent 或 unknown，允许两组都遗漏。 |
+| kind、kind_basis | 必要条件填 necessary，可行做法填 recipe，并给出依据。未定或旧版缺字段按 undetermined。 |
+
+**单次执行复核。** 填 replays 数组，index 从零起算，run_hash 取该轮索引。以下为一条 hit 记录的结构。file 为相对运行目录的原始文本证据，行号从 1 起算，sha256 是文件原始字节的 SHA-256。分别定位支持 PC 与状态归属的原始观测；可引用同一行，只要该行确实包含两项证据。审核者须逐条确认该位置对应同一任务、重放轮次、对象、调用和预定时刻。程序核对摘要、引文及一致性，证据内容的语义由评审者负责。
+
+```json
+{"arm":"ft","target":"toy","rep":0,"index":0,"run_hash":"索引指纹","label":"hit",
+ "evidence":"两处原始记录指向同一对象与调用","at_registered_time":true,
+ "pc":{"call_instance":"call-3","object":"A","ref":{"file":"traces/replay0.txt","line":8,"quote":"原始覆盖观测","sha256":"文件摘要"}},
+ "state":{"call_instance":"call-3","object":"A","ref":{"file":"traces/replay0.txt","line":11,"quote":"原始状态观测","sha256":"文件摘要"}}}
+```
+
+miss 需要 all_candidates_excluded 为 true，以及同格式的 exclusion_ref，说明如何排除所有候选。缺少有效引用、旧版只有手填标识、错误执行或无法归属时记 unknown。仅读取真实存档中已有的记录；重新执行所得证据只能用于它所在的那次执行。
+
+**主比较。** arms 为各组可观测已启动任务。ft_st 按 (target, rep) 匹配双方均已启动的任务，列双方确认成功、仅 ST、仅 FT、双方均未获确认成功及各组未配对数。主终点为获得确认有效种子，故未知、超时、无产出、已启动但未完成仍计入分母；同时检查单组状态分布。报告 ST−FT 配对差、双侧精确 McNemar 检验及按目标重采样的区间（至少两个配对目标）。零对时不计算差值或检验。SeedGen 无逐任务启动记录时单列可恢复分母。pc_reached_replays_by_state 的单位是重放轮次，与任务分母分开。
+
+**反馈前诊断。** 可在 first_candidates 数组审阅每次 FT/ST 任务的首次留档执行，复制索引给出的 program_id 和 run_hash；其余判据及证据字段与单次复核相同。first_vs_final_single_observation 每项为“首次留档执行标签/最终种子首次重放标签”的计数。二者各用一次观测，缺证记 unknown。解析失败或没有进入 Verifier 的尝试不在首次留档执行中。三轮多数票仅用于最终任务主终点。
+
+**补回前冻结。** 从复核后的 FT 失败、约束出处和必要性记录中人工批准最多 12 对。approved.json 是一个数组，每项包含 target、rep、restored，restored 是形如 `[{"text":"经复核的约束原文"}]` 的列表。旧 select 的 candidates.json 仅是参考草案，不能作为审核依据。冻结会核查所选 FT 的新标签和所补每条文本的复核资格，原子发布 repair/frozen.json 并绑定输入指纹。已开始补回的历史记录只做回顾性分析。运行前重新核对归档研究记录和 FT 复核输入。
+
+```bash
+ifz repair freeze -c configs/experiment.yaml --plan approved.json --evidence-reviews pre-repair.json
+```
+
+补回后复算时将先前人工评审和新增重放评审合在一份 review.json 中。必要条件配对进主表，做法和混合干预分列辅助表。net_gain 是“仅补回成功减仅原样成功”占合格完整配对的比例。incomplete、未获确认成功及事后审核出现分歧分别报告。旧 plan.json 的计算带 historical_unfrozen 标识，不能作为前瞻冻结的证据。

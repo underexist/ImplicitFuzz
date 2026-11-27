@@ -1,8 +1,10 @@
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from implicitfuzz.cli import main
+from implicitfuzz.analysis.review_protocol import ArchiveCitations
 
 from implicitfuzz.analysis.evidence import fingerprint, replay_label, summarize_evidence
 from implicitfuzz.util import append_jsonl, write_json
@@ -15,12 +17,19 @@ class TestEvidence(TestCase):
 
     def check_archive(self, tmp_path):
         run = dict(executed=True, pc_hit=True, state_ok=True, goal_ok=True)
-        joint = dict(call_instance="r0/call-3", object="queue-1")
+        raw = b"candidate observation"
+        (tmp_path / "trace.txt").write_bytes(raw)
+        ref = dict(file="trace.txt", line=1, quote="observation", sha256=sha256(raw).hexdigest())
+        citations = ArchiveCitations(tmp_path)
+        joint = dict(call_instance="r0/call-3", object="queue-1", ref=ref)
         review = dict(index=0, run_hash=fingerprint(run), label="hit", evidence="trace:8,11",
                       at_registered_time=True, pc=joint, state=joint)
+        assert replay_label(run, review, citations) == "hit"
+        assert replay_label(run, {**review, "pc": dict(joint, ref={})}, citations) == "unknown"
+        assert replay_label(run, {**review, "state": dict(joint, ref=dict(ref, line=2))}, citations) == "unknown"
         assert replay_label(run, None) == "unknown"
-        assert replay_label(run, {**review, "state": dict(joint, object="queue-2")}) == "unknown"
-        assert replay_label(run, {**review, "state": dict(joint, call_instance="r0/call-4")}) == "unknown"
+        assert replay_label(run, {**review, "state": dict(joint, object="queue-2")}, citations) == "unknown"
+        assert replay_label(run, {**review, "state": dict(joint, call_instance="r0/call-4")}, citations) == "unknown"
         assert replay_label(run, {**review, "at_registered_time": False}) == "unknown"
         assert replay_label(run, {**review, "label": "miss"}) == "unknown"
         with self.assertRaisesRegex(ValueError, "different record"):
@@ -33,7 +42,7 @@ class TestEvidence(TestCase):
             for index in (0, 1):
                 item = dict(review, **key, arm=arm, index=index)
                 if arm != "ftr":
-                    item.update(label="miss", all_candidates_excluded=True, evidence="all events linked to other object")
+                    item.update(label="miss", all_candidates_excluded=True, exclusion_ref=ref, evidence="all events linked to other object")
                 reviews.append(item)
         append_jsonl(tmp_path / "status.jsonl", dict(key, rep=1, arm="ft", ev="start"))
         write_json(tmp_path / "results/timeout.json", dict(key, rep=2, arm="ft", stop_reason="budget:wall", final_program=""))
@@ -47,10 +56,16 @@ class TestEvidence(TestCase):
         assert base["arms"]["ft"]["outcomes"] == {"unknown": 1, "incomplete": 1, "timeout": 1}
         assert base["repair"]["net_gain"] is None
         evidence = dict(key, constraint="A is full", input_hash=base["inputs"][0]["input_hash"], correct=True,
-                        source="documented", message=0, quote="A is full", ft="absent", st="full")
+                        kind="necessary", kind_basis="test specification", source="documented", message=0, quote="A is full", ft="absent", st="full")
         path = tmp_path / "review.json"
         write_json(path, dict(replays=reviews, constraints=[evidence]))
         report = summarize_evidence(tmp_path, path)
+        verified = tmp_path / "analysis/evidence_summary.json"
+        saved = verified.read_bytes()
+        summarize_evidence(tmp_path)
+        assert verified.read_bytes() == saved
+        assert (tmp_path / "analysis/evidence_index.json").is_file()
+        assert report["review_hash"] == fingerprint(dict(replays=reviews, constraints=[evidence]))
         assert report["arms"]["ft"]["observed_started"] == 3
         assert report["repair"]["repair_only"] == 1
         assert report["repair"]["net_gain"] == 1
@@ -58,3 +73,80 @@ class TestEvidence(TestCase):
         write_json(path, dict(replays=reviews, constraints=[dict(evidence, quote="not in the record")]))
         with self.assertRaisesRegex(ValueError, "quote not found"):
             summarize_evidence(tmp_path, path)
+
+    def test_paired_statistics_and_strata(self):
+        from implicitfuzz.analysis.review_protocol import paired_table, target_tables
+        rows = {}
+        for n in range(6):
+            rows["st", "a", n] = "valid"
+            rows["ft", "a", n] = "unknown"
+        rows["st", "b", 0] = rows["ft", "b", 0] = "timeout"
+        rows["ft", "b", 1] = "valid"
+        table = paired_table(rows)
+        self.assertEqual((table["st_only"], table["neither"], table["unmatched_ft"]), (6, 1, 1))
+        self.assertEqual(table["st_minus_ft"], 6 / 7)
+        self.assertEqual(table["exact_mcnemar_p"], 0.03125)
+        counts = target_tables(rows, {"a": {"pc_implies_state": "no", "basis": "example source"}})
+        self.assertEqual(counts["no"]["paired"], 6)
+        self.assertEqual(counts["unregistered"]["paired"], 1)
+        self.assertIsNone(counts["yes"]["exact_mcnemar_p"])
+
+    def test_prospective_freeze_and_resume(self):
+        from implicitfuzz.analysis.frozen_plan import freeze_plan, read_frozen_manifest
+        from implicitfuzz.util import read_json
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            key = dict(target="example", rep=0)
+            raw = b"all complete calls excluded"
+            (out / "trace").write_bytes(raw)
+            ref = dict(file="trace", line=1, quote=raw.decode(), sha256=sha256(raw).hexdigest())
+            run = dict(executed=True, pc_hit=False)
+            rp = out / "reverify/ft__example__rep0.json"
+            write_json(rp, dict(key, arm="ft", runs=[run] * 3))
+            write_json(out / "extraction/example__rep0.json",
+                       dict(key, ft={}, st={}, transcript=[dict(content="required X")]))
+            base = summarize_evidence(out)
+            reviewed = dict(key, constraint="X", input_hash=base["inputs"][0]["input_hash"],
+                            correct=True, source="documented", message=0, quote="required X", ft="absent",
+                            st="full", kind="necessary", kind_basis="example source")
+            votes = [dict(key, index=i, arm="ft", run_hash=fingerprint(run), label="miss", evidence="trace",
+                          all_candidates_excluded=True, exclusion_ref=ref) for i in (0, 1)]
+            notes, selection = out / "review.json", out / "approved.json"
+            write_json(notes, dict(replays=votes, constraints=[reviewed]))
+            write_json(selection, [dict(key, restored=[dict(text="other")])])
+            with self.assertRaisesRegex(ValueError, "unreviewed"):
+                freeze_plan(out, selection, notes)
+            write_json(selection, [dict(key, restored=[dict(text="X")])])
+            dest = freeze_plan(out, selection, notes)
+            self.assertEqual(read_frozen_manifest(out)["plan"], read_json(selection))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                freeze_plan(out, selection, notes)
+            write_json(rp, dict(key, arm="ft", runs=[]))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                read_frozen_manifest(out)
+            dest.unlink()
+            append_jsonl(out / "status.jsonl", dict(key, arm="ftx", ev="start"))
+            with self.assertRaisesRegex(ValueError, "retrospectively"):
+                freeze_plan(out, selection, notes)
+
+    def test_first_candidate_needs_its_own_evidence(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            key = dict(target="example", rep=0, arm="st")
+            run = dict(executed=True, pc_hit=True, state_ok=True)
+            write_json(out / "results/x.json", dict(key, executions=[dict(id="P1", oracle=run)], final_program="x"))
+            write_json(out / "reverify/x.json", dict(key, runs=[run] * 3))
+            raw = b"first execution observation"
+            (out / "first").write_bytes(raw)
+            ref = dict(file="first", line=1, quote="observation", sha256=sha256(raw).hexdigest())
+            observation = dict(call_instance="3", object="A", ref=ref)
+            vote = dict(key, program_id="P1", run_hash=fingerprint(run), label="hit", evidence="trace",
+                        pc=observation, state=observation, at_registered_time=True)
+            path = out / "r.json"
+            write_json(path, dict(first_candidates=[vote]))
+            report = summarize_evidence(out, path)
+            self.assertEqual(report["first_vs_final_single_observation"]["st"]["hit/unknown"], 1)
+            self.assertEqual(report["tasks"][0]["status"], "unknown")
+            write_json(path, dict(first_candidates=[dict(vote, program_id="P2")]))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                summarize_evidence(out, path)

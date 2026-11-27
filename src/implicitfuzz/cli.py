@@ -181,9 +181,9 @@ def cmd_analyze(args) -> int:
     cfg = _cfg(args)
     if args.evidence_only or args.evidence_reviews:
         from .analysis.evidence import summarize_evidence
-        report = summarize_evidence(cfg.out, args.evidence_reviews)
-        print(json.dumps({"arms": report["arms"], "repair": report["repair"]}, indent=2))
-        print(cfg.out / "analysis" / "evidence_summary.json")
+        report = summarize_evidence(cfg.out, args.evidence_reviews, args.target_strata)
+        print(json.dumps({"arms": report["arms"], "ft_st": report["ft_st"], "repair": report["repair"]}, indent=2))
+        print(cfg.out / "analysis" / ("evidence_summary.json" if args.evidence_reviews else "evidence_index.json"))
         return 0
     if not args.skip_judge:
         run_omission_analysis(cfg, make_judge_client(cfg))
@@ -202,9 +202,16 @@ def cmd_analyze(args) -> int:
 def cmd_repair(args) -> int:
     from . import repair
     cfg = _cfg(args)
-    if args.action == "select":
+    if args.action == "freeze":
+        from .analysis.frozen_plan import freeze_plan
+        if not args.plan or not args.evidence_reviews:
+            raise ValueError("freeze requires --plan and --evidence-reviews")
+        print(freeze_plan(cfg.out, args.plan, args.evidence_reviews))
+    elif args.action == "select":
         repair.select(cfg, max_tasks=args.max, include_partial=args.include_partial)
     else:
+        from .analysis.frozen_plan import read_frozen_manifest
+        read_frozen_manifest(cfg.out)
         from .llm import make_client
         from .vm import make_executor, vm_indices
         idx = [int(x) for x in args.vms.split(",")] if args.vms else vm_indices(cfg)
@@ -297,14 +304,17 @@ def main(argv=None) -> int:
     p.add_argument("--hours", type=float, default=None)
     p.add_argument("--reps", default="")
     p = add("analyze", cmd_analyze, "omission judges + statistics + report")
+    p.add_argument("--target-strata", type=Path, help="pre-registered JSON annotations for evidence reports")
     p.add_argument("--evidence-only", action="store_true", help="offline reviewed evidence tables")
     p.add_argument("--evidence-reviews", type=Path, help="apply reviewed JSON to archived evidence")
     p.add_argument("--skip-judge", action="store_true")
     p.add_argument("--audit", action="store_true", help="export a CSV sample for human audit")
     p.add_argument("--audit-score", default="", help="filled audit CSV -> judge/human agreement (kappa)")
     p = add("repair", cmd_repair, "repair experiment: select FT failures | run ftr/ftx")
-    p.add_argument("action", choices=["select", "run"])
-    p.add_argument("--max", type=int, default=12)
+    p.add_argument("action", choices=["select", "freeze", "run"])
+    p.add_argument("--plan", type=Path, help="manually approved candidate list to freeze")
+    p.add_argument("--evidence-reviews", type=Path, help="pre-repair reviewed evidence JSON")
+    p.add_argument("--max", type=int, help="optional cap on the draft candidate list")
     p.add_argument("--include-partial", action="store_true")
     p.add_argument("--vms", default="")
     p.add_argument("--hours", type=float, default=None)
