@@ -21,7 +21,7 @@ from implicitfuzz.run_compat import (
 from implicitfuzz.seedgen_baseline import collect, prepare, run
 from implicitfuzz.targets import Target, filter_targets
 from implicitfuzz.util import append_jsonl, write_json
-from implicitfuzz.vm import ExecResult, finalize_exec_result
+from implicitfuzz.vm import ExecResult, decode_ssh_output, finalize_exec_result
 
 
 def _budget():
@@ -283,3 +283,14 @@ def test_seedgen_partial_collect_does_not_hide_missing_this_round(tmp_path):
     saved = {r["target"]: r for r in json.loads((out / "seedgen" / "results.json").read_text())}
     assert saved["t1"]["seed_syz"] == "a()"
     assert "t2" not in saved
+
+
+def test_decode_ssh_output_replaces_invalid_utf8():
+    # Byte 0x91 appeared in formal-guest bpftrace/syz-execprog SSH output.
+    raw = b"@@IFZ EPOUT\nCALL 0: ok\n" + bytes([0x91]) + b"\n@@IFZ END\n"
+    text = decode_ssh_output(raw)
+    assert "@@IFZ EPOUT" in text
+    assert "@@IFZ END" in text
+    assert "\ufffd" in text or "\x91" not in text
+    assert decode_ssh_output(None) == ""
+    assert decode_ssh_output("already text") == "already text"

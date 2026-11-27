@@ -135,6 +135,21 @@ cd /; rm -rf "$D"
 """
 
 
+
+def decode_ssh_output(data: bytes | str | None) -> str:
+    """Decode a guest/SSH byte stream without aborting on invalid UTF-8.
+
+    Kernel, bpftrace, and syz-execprog output can contain non-UTF-8 bytes
+    (for example 0x91). Replacing them keeps the surrounding text, including
+    @@IFZ markers, usable.
+    """
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    return data.decode("utf-8", errors="replace")
+
+
 class SSHExecutor:
     def __init__(self, inst: VMInstance, vmcfg: VMConfig, index: int):
         self.inst = inst
@@ -156,7 +171,9 @@ class SSHExecutor:
             return False
 
     def shell(self, command: str, timeout: int = 60) -> subprocess.CompletedProcess:
-        return subprocess.run(self._ssh() + [command], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(self._ssh() + [command], capture_output=True, timeout=timeout)
+        return subprocess.CompletedProcess(
+            p.args, p.returncode, decode_ssh_output(p.stdout), decode_ssh_output(p.stderr))
 
     def restart(self) -> bool:
         if self.cfg.restart_cmd:
@@ -182,16 +199,19 @@ class SSHExecutor:
             args=" ".join(shlex.quote(a) for a in self.cfg.execprog_args))
         t0 = time.time()
         try:
-            p = subprocess.run(self._ssh() + [self.cfg.remote_shell, "-s"], input=script, capture_output=True, text=True,
+            p = subprocess.run(self._ssh() + [self.cfg.remote_shell, "-s"], input=script.encode(),
+                               capture_output=True,
                                timeout=self.cfg.exec_timeout + self.cfg.probe_attach_timeout + 90)
         except subprocess.TimeoutExpired:
             res.vm_error = "ssh timed out (VM hung?)"
             res.duration = time.time() - t0
             return res
         res.duration = time.time() - t0
-        out = p.stdout
+        out = decode_ssh_output(p.stdout)
+        # stderr may also be non-UTF-8; decode it before interpolating into vm_error.
+        err = decode_ssh_output(p.stderr)
         if "@@IFZ END" not in out:
-            res.vm_error = f"ssh rc={p.returncode}: {(p.stderr or out)[-1500:]}"
+            res.vm_error = f"ssh rc={p.returncode}: {(err or out)[-1500:]}"
         parse_remote_output(out, res)
         finalize_exec_result(res, program)
         return res
