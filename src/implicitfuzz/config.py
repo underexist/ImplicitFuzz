@@ -28,8 +28,11 @@ class LLMConfig:
     max_retries: int = 8
     concurrency: int = 6                   # parallel in-flight LLM requests (all workers)
     extra_body: dict = field(default_factory=dict)  # e.g. {"reasoning_effort": "medium"}
-    # Model for post-hoc analysis judges; empty -> same as `model`.
+    # Post-hoc analysis judges. Empty -> same endpoint/key/model as above. Using another vendor's model
+    # avoids self-preference bias (the judged handoffs were written by `model`).
     judge_model: str = ""
+    judge_base_url: str = ""
+    judge_api_key_env: str = ""
 
 
 @dataclass

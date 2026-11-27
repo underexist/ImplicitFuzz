@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-NAMES = {"ft": "Free-text handoff", "st": "Structured handoff", "seedgen": "SeedGen (upstream)"}
+NAMES = {"ft": "Free-text handoff", "st": "Structured handoff", "seedgen": "SeedGen (upstream)",
+         "ftr": "FT + restored constraints (repair)", "ftx": "FT re-run (control)"}
 
 
 def _pct(x) -> str:
@@ -74,6 +75,38 @@ def write_report(cfg, s: dict) -> Path:
                                  for k in ("0", "1-2", ">=3"))
             L.append(f"| {NAMES.get(arm, arm)} | {_pct(d['p_violated_if_absent'])} | "
                      f"{_pct(d['p_violated_if_present'])} | {d['fisher_p']:.4f} | {buckets} |")
+    if om.get("length"):
+        ln = om["length"]
+        L += ["", "### Length control", "",
+              "| Handoff | Median content chars | Spearman(length, absent rate) |", "|---|---|---|"]
+        for arm, d in ln["per_arm"].items():
+            L.append(f"| {NAMES.get(arm, arm)} | {_num(d['median_content_chars'])} | "
+                     f"{_num(d['spearman_length_vs_absent'], 2)} |")
+        for k, d in ln["paired_by_length"].items():
+            L.append(f"\n- pairs with {k.replace('_', ' ')}: n={d['n_pairs']}, mean(ST absent rate - FT absent rate) = "
+                     f"{_num(d['mean_st_minus_ft_absent_rate'], 3)}")
+    if om.get("gold", {}).get("n_target_reps"):
+        g = om["gold"]
+        L += ["", f"### Calibration against human gold constraints ({g['n_target_reps']} target-reps)", "",
+              "| Handoff | Gold constraints | Absent | Absent rate |", "|---|---|---|---|"]
+        for arm, d in g["per_arm"].items():
+            L.append(f"| {NAMES.get(arm, arm)} | {d['n']} | {d['absent']} | {_pct(d['absent_rate'])} |")
+    rp = s.get("repair") or {}
+    if rp.get("completed_pairs"):
+        L += ["", "## Table 4: Repair experiment (restoring lost constraints)", "",
+              f"{rp['completed_pairs']} FT failures re-run twice: with the missing reference constraints appended "
+              f"(mean {_num(rp['mean_restored_constraints'], 1)} restored) vs. unchanged.", "",
+              "| Condition | Rescued (valid seed) | Rescue rate |", "|---|---|---|",
+              f"| FT + restored constraints | {rp['rescued_by_repair']} | {_pct(rp['rescue_rate_repair'])} |",
+              f"| FT re-run (control) | {rp['rescued_by_rerun']} | {_pct(rp['rescue_rate_rerun'])} |",
+              "", f"Discordant pairs: repair-only {rp['repair_only']}, rerun-only {rp['rerun_only']}, "
+              f"exact McNemar p = {rp['mcnemar_p']:.4f}"]
+    au = s.get("audit")
+    if au:
+        L += ["", "## Judge reliability (human audit)", "",
+              f"n = {au['n']}; 3-way agreement {_pct(au['agreement_3way'])} (kappa {_num(au['kappa_3way'], 2)}); "
+              f"absent-vs-present agreement {_pct(au['agreement_absent_vs_present'])} "
+              f"(kappa {_num(au['kappa_absent_vs_present'], 2)})"]
     L += ["", "## Verifier reliability (online; ST only, the FT verifier answers in prose)", ""]
     for arm, a in s["arms"].items():
         if arm == "st":

@@ -108,8 +108,8 @@ def load_outcomes(out: Path) -> dict[tuple[str, str, int], dict]:
 def summarize(cfg) -> dict:
     out = cfg.out
     rows = load_outcomes(out)
-    arms = sorted({k[0] for k in rows}, key=lambda a: ["ft", "st", "seedgen"].index(a)
-                  if a in ("ft", "st", "seedgen") else 9)
+    order = ["ft", "st", "seedgen", "ftx", "ftr"]
+    arms = sorted({k[0] for k in rows}, key=lambda a: order.index(a) if a in order else 9)
     summary: dict = {"arms": {}, "tests": {}, "omission": {}, "n_rows": len(rows)}
     for arm in arms:
         rs = [r for k, r in rows.items() if k[0] == arm]
@@ -152,11 +152,12 @@ def summarize(cfg) -> dict:
             c += (not x) and y
         return {"both": both, "neither": neither, f"{a1}_only": b, f"{a2}_only": c, "n": both + neither + b + c,
                 "mcnemar_p": mcnemar_exact(b, c)}
-    for a1, a2 in (("st", "ft"), ("st", "seedgen"), ("ft", "seedgen")):
+    for a1, a2 in (("st", "ft"), ("st", "seedgen"), ("ft", "seedgen"), ("ftr", "ftx")):
         if a1 in arms and a2 in arms:
             summary["tests"][f"{a1}_vs_{a2}"] = {"valid_seed": paired(a1, a2),
                                                   "pc_valid": paired(a1, a2, "pc_valid")}
     summary["omission"] = omission_summary(out, rows)
+    summary["repair"] = repair_summary(out, rows)
     write_json(out / "analysis" / "summary.json", summary)
     write_tables(out, rows, summary)
     try:
@@ -231,7 +232,103 @@ def omission_summary(out: Path, rows) -> dict:
                 b += (not s_abs) and f_abs
                 c += s_abs and not f_abs
         res["paired_st_vs_ft"] = {"st_has_ft_absent": b, "ft_has_st_absent": c, "mcnemar_p": mcnemar_exact(b, c)}
+    res["length"] = length_summary(files)
+    res["gold"] = gold_summary(files)
     return res
+
+
+def spearman(xs: list[float], ys: list[float]) -> float:
+    n = len(xs)
+    if n < 3:
+        return float("nan")
+
+    def ranks(v):
+        order = sorted(range(n), key=lambda i: v[i])
+        r = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and v[order[j + 1]] == v[order[i]]:
+                j += 1
+            for k in range(i, j + 1):
+                r[order[k]] = (i + j) / 2
+            i = j + 1
+        return r
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = mean(rx), mean(ry)
+    cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    vx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    vy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    return cov / (vx * vy) if vx and vy else float("nan")
+
+
+def length_summary(files) -> dict:
+    """Is the ST advantage just 'more text'? Content length per arm, length-vs-omission correlation,
+    and the ST-FT omission difference within pairs where FT is at least as long as ST."""
+    per_arm = defaultdict(lambda: {"chars": [], "absent_rate": []})
+    strata = {"ft_longer_or_equal": [], "ft_shorter": []}  # (st_absent_rate - ft_absent_rate)
+    for p in files:
+        row = read_json(p)
+        cc = row.get("content_chars") or row.get("handoff_chars") or {}
+        rates = {}
+        for arm, m in row["match"].items():
+            n = len(m)
+            if not n:
+                continue
+            rates[arm] = sum(v.get("status") == "absent" for v in m.values()) / n
+            per_arm[arm]["chars"].append(cc.get(arm, 0))
+            per_arm[arm]["absent_rate"].append(rates[arm])
+        if "st" in rates and "ft" in rates and cc.get("st"):
+            key = "ft_longer_or_equal" if cc.get("ft", 0) >= cc["st"] else "ft_shorter"
+            strata[key].append(rates["st"] - rates["ft"])
+    out = {"per_arm": {}, "paired_by_length": {}}
+    for arm, d in per_arm.items():
+        out["per_arm"][arm] = {"median_content_chars": median(d["chars"]),
+                               "spearman_length_vs_absent": spearman(d["chars"], d["absent_rate"])}
+    for k, v in strata.items():
+        out["paired_by_length"][k] = {"n_pairs": len(v), "mean_st_minus_ft_absent_rate": mean(v)}
+    return out
+
+
+def gold_summary(files) -> dict:
+    """Absolute omission against human-written gold constraints (calibration subset)."""
+    per_arm = defaultdict(lambda: {"full": 0, "partial": 0, "absent": 0})
+    n_rows = 0
+    for p in files:
+        row = read_json(p)
+        if not row.get("gold_match"):
+            continue
+        n_rows += 1
+        for arm, m in row["gold_match"].items():
+            for v in m.values():
+                st = v.get("status", "absent")
+                per_arm[arm][st if st in ("full", "partial", "absent") else "absent"] += 1
+    res = {"n_target_reps": n_rows, "per_arm": {}}
+    for arm, d in per_arm.items():
+        n = sum(d.values())
+        res["per_arm"][arm] = {**d, "n": n, "absent_rate": d["absent"] / n if n else float("nan")}
+    return res
+
+
+def repair_summary(out: Path, rows) -> dict:
+    """Paired comparison of the repair experiment (ftr: restored constraints, ftx: plain re-run)."""
+    plan_p = out / "repair" / "plan.json"
+    if not plan_p.exists():
+        return {}
+    plan = read_json(plan_p)
+    pairs = []
+    for it in plan:
+        a, b = rows.get(("ftr", it["target"], it["rep"])), rows.get(("ftx", it["target"], it["rep"]))
+        if a and b and a.get("reverified") and b.get("reverified"):
+            pairs.append((bool(a["valid_seed"]), bool(b["valid_seed"]), it.get("st_valid", False),
+                          len(it.get("restored_ids", []))))
+    b = sum(1 for x, y, _, _ in pairs if x and not y)
+    c = sum(1 for x, y, _, _ in pairs if y and not x)
+    return {"planned": len(plan), "completed_pairs": len(pairs),
+            "rescued_by_repair": sum(x for x, _, _, _ in pairs), "rescued_by_rerun": sum(y for _, y, _, _ in pairs),
+            "repair_only": b, "rerun_only": c, "mcnemar_p": mcnemar_exact(b, c),
+            "rescue_rate_repair": mean(x for x, _, _, _ in pairs), "rescue_rate_rerun": mean(y for _, y, _, _ in pairs),
+            "mean_restored_constraints": mean(n for *_, n in pairs)}
 
 
 def write_tables(out: Path, rows, summary) -> None:

@@ -1,0 +1,7 @@
+# Human-written ground-truth constraints for one target (calibration subset).
+# Rename to <target_id>.yaml. Write it from the kernel source only, before looking at any handoff.
+constraints:
+  - {text: "the socket passed to tcp_disconnect is in TCP_LISTEN (10)", category: object_state}
+  - {text: "listen() was called on a bound TCP socket before the disconnect", category: ordering}
+  - {text: "the accept queue is non-empty: another socket connected to it over loopback and the handshake completed", category: resource}
+  - {text: "tcp_disconnect is reached via connect(fd, {AF_UNSPEC}) on the listening socket", category: entry}

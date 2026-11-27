@@ -132,4 +132,6 @@ def handoff_for_arm(ex: dict, arm: str) -> tuple[str, str, int]:
     """Return (format label, handoff text, handoff-fork tokens) for the arm."""
     if arm == "st":
         return "structured JSON", ex["st"]["text"], ex["st"]["tokens"]
-    return "free text", ex["ft"]["text"], ex["ft"]["tokens"]
+    if arm == "ftr":  # repair experiment: FT note + restored constraints
+        return "free text", ex["ftr"]["text"], ex["ftr"]["tokens"]
+    return "free text", ex["ft"]["text"], ex["ft"]["tokens"]  # ft, ftx

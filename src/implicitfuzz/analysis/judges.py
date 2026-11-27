@@ -92,6 +92,32 @@ def judge_execution(judge: CachedJudge, reference: list[dict], program: str, rec
     return {r["id"]: got.get(r["id"], {"status": "unknown", "evidence": ""}) for r in reference}
 
 
+def content_chars(arm: str, text: str, ex: dict | None = None) -> int:
+    """Characters of *content* (JSON keys and punctuation excluded for ST), for length control."""
+    if arm == "st" and ex and ex["st"].get("handoff"):
+        def walk(v):
+            if isinstance(v, str):
+                return len(v)
+            if isinstance(v, dict):
+                return sum(walk(x) for x in v.values())
+            if isinstance(v, list):
+                return sum(walk(x) for x in v)
+            return len(str(v))
+        return walk(ex["st"]["handoff"])
+    return len(text or "")
+
+
+def load_gold(cfg, target_id: str) -> list[dict] | None:
+    """Optional human-written ground-truth constraints: targets/gold/<target>.yaml (calibration subset)."""
+    import yaml
+    p = Path(cfg.experiment.targets).parent / "gold" / f"{target_id}.yaml"
+    if not p.exists():
+        return None
+    items = (yaml.safe_load(p.read_text()) or {}).get("constraints") or []
+    return [{"id": f"G{i + 1}", "text": it["text"] if isinstance(it, dict) else str(it),
+             "category": it.get("category", "") if isinstance(it, dict) else ""} for i, it in enumerate(items)]
+
+
 def run_omission_analysis(cfg, llm) -> list[dict]:
     out = cfg.out
     judge = CachedJudge(llm, out / "analysis" / "judge_cache")
@@ -120,7 +146,12 @@ def run_omission_analysis(cfg, llm) -> list[dict]:
                 exec_level[arm] = judge_execution(judge, R, prog, rvd.get("record", ""))
         row = {"target": ex["target"], "rep": ex["rep"], "reference": R, "A": ref["A"], "B": ref["B"],
                "match": matches, "exec": exec_level,
-               "handoff_chars": {a: len(t) for a, t in handoffs.items()}}
+               "handoff_chars": {a: len(t) for a, t in handoffs.items()},
+               "content_chars": {a: content_chars(a, t, ex) for a, t in handoffs.items()}}
+        gold = load_gold(cfg, ex["target"])
+        if gold:
+            row["gold"] = gold
+            row["gold_match"] = {arm: match_handoff(judge, gold, txt) for arm, txt in handoffs.items()}
         rows.append(row)
         write_json(out / "analysis" / "omission" / f"{ex['target']}__rep{ex['rep']}.json", row)
         print(f"omission {ex['target']} rep{ex['rep']}: |R|={len(R)} " + " ".join(
@@ -133,6 +164,44 @@ def _final_program(out: Path, arm: str, task: str, sg: dict | None) -> str:
         return (sg or {}).get("seed_syz", "")
     p = out / "results" / f"{task}.json"
     return read_json(p).get("final_program", "") if p.exists() else ""
+
+
+def _handoff_file(out: Path, arm: str, target: str, rep: int) -> str:
+    if arm == "seedgen":
+        return str(out / "seedgen" / "results.json") + f" ({target}, rep{rep}: analyzer_handoffs)"
+    return str(out / "extraction" / f"{target}__rep{rep}.json") + f" ({arm}.text)"
+
+
+def score_audit(path: str) -> dict:
+    """Agreement between the LLM judge and the human labels in a filled audit CSV."""
+    import csv
+    labels = ("full", "partial", "absent")
+    pairs = []
+    with open(path, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            h, j = (r.get("human") or "").strip().lower(), (r.get("judge") or "").strip().lower()
+            if h in labels and j in labels:
+                pairs.append((j, h, r.get("arm", "")))
+
+    def kappa(ps, cats):
+        n = len(ps)
+        if n == 0:
+            return float("nan"), float("nan")
+        po = sum(a == b for a, b in ps) / n
+        pe = sum((sum(a == c for a, _ in ps) / n) * (sum(b == c for _, b in ps) / n) for c in cats)
+        return po, (po - pe) / (1 - pe) if pe < 1 else 1.0
+    three = [(a, b) for a, b, _ in pairs]
+    binary = [("absent" if a == "absent" else "present", "absent" if b == "absent" else "present") for a, b, _ in pairs]
+    po3, k3 = kappa(three, labels)
+    po2, k2 = kappa(binary, ("absent", "present"))
+    res = {"n": len(pairs), "agreement_3way": po3, "kappa_3way": k3, "agreement_absent_vs_present": po2,
+           "kappa_absent_vs_present": k2, "per_arm": {}}
+    for arm in sorted({a for _, _, a in pairs}):
+        ps = [("absent" if a == "absent" else "present", "absent" if b == "absent" else "present")
+              for a, b, x in pairs if x == arm]
+        po, k = kappa(ps, ("absent", "present"))
+        res["per_arm"][arm] = {"n": len(ps), "agreement": po, "kappa": k}
+    return res
 
 
 def export_audit_csv(cfg, n_per_arm: int = 40) -> Path:
@@ -148,7 +217,7 @@ def export_audit_csv(cfg, n_per_arm: int = 40) -> Path:
             for rid, v in m.items():
                 rows.append({"target": row["target"], "rep": row["rep"], "arm": arm, "rid": rid,
                              "reference": refs[rid]["text"], "judge": v.get("status"), "quote": v.get("quote", ""),
-                             "human": ""})
+                             "handoff_file": _handoff_file(out, arm, row["target"], row["rep"]), "human": ""})
     rnd = random.Random(1)
     sample = []
     for arm in sorted({r["arm"] for r in rows}):

@@ -62,10 +62,12 @@ def script(messages, tools):
                  "sources": ["A1", "B1"]},
                 {"id": "R2", "text": "flags bit0 must be clear", "category": "value", "sources": ["A2"]}]}), []
         if "decide whether the handoff conveys" in user:
-            full_r2 = '"C2"' in user or "flags" in user.split(">>>")[0] and "C2" in user
-            return json.dumps({"items": [{"id": "R1", "status": "full", "missing": "", "quote": "TCP_LISTEN"},
-                                         {"id": "R2", "status": "full" if full_r2 else "absent", "missing": "",
-                                          "quote": ""}]}), []
+            import re
+            ref_part, handoff = user.split("<<<", 1)
+            ids = re.findall(r"^([RG]\d+) ", ref_part, flags=re.M)
+            conveys_flags = '"C2"' in handoff or "flags" in handoff
+            return json.dumps({"items": [{"id": i, "status": "full" if (i.endswith("1") or conveys_flags) else "absent",
+                                          "missing": "", "quote": ""} for i in ids]}), []
         return json.dumps({"items": [{"id": "R1", "status": "satisfied", "evidence": "probe"},
                                      {"id": "R2", "status": "unknown", "evidence": ""}]}), []
     if "Constraint Extractor" in system and "You are the Constraint Extractor" in system:
@@ -122,6 +124,10 @@ def dry_run(d: Path) -> None:
         "probe": {"attach": "kprobe:demo_target", "record": {"state": "((struct sock *)arg0)->__sk_common.skc_state"},
                   "predicate": "state == 10"}}]}
     (d / "targets.yaml").write_text(yaml.safe_dump(targets))
+    (d / "gold").mkdir(exist_ok=True)
+    (d / "gold" / "demo_listen.yaml").write_text(yaml.safe_dump({"constraints": [
+        {"text": "socket is listening (TCP_LISTEN)", "category": "object_state"},
+        {"text": "flags bit 0 clear", "category": "value"}]}))
     conf = {
         "experiment": {"name": "dry", "out_dir": str(d / "run"), "targets": str(d / "targets.yaml"), "reps": 2,
                        "reverify_runs": 3},
@@ -161,3 +167,34 @@ def dry_run(d: Path) -> None:
     assert s["arms"]["st"]["valid_seed_rate"] == 1.0
     assert s["arms"]["seedgen"]["pc_valid_rate"] == 1.0
     assert s["arms"]["seedgen"]["valid_seed_rate"] == 0.0  # no 'backlog' marker -> state probe says 7
+    assert s["omission"]["gold"]["n_target_reps"] == 2
+    assert "length" in s["omission"]
+
+    # ---- repair experiment: pretend the FT seeds failed re-verification
+    from .analysis.judges import export_audit_csv, score_audit
+    from . import repair
+    for p in (cfg.out / "reverify").glob("ft__*.json"):
+        rv = json.loads(p.read_text())
+        rv["goal_ok_majority"] = False
+        p.write_text(json.dumps(rv))
+    plan = repair.select(cfg, max_tasks=5)
+    assert plan and all(it["restored_ids"] == ["R2"] for it in plan)
+    repair.run(cfg, llm, [FakeExecutor("fakeA", TARGET_PC), FakeExecutor("fakeB", TARGET_PC)], sym=sym)
+    assert (cfg.out / "results" / "ftr__demo_listen__rep0.json").exists()
+    prompt = json.loads((cfg.out / "transcripts" / "ftr__demo_listen__rep0.json").read_text())[1]["content"]
+    assert "Additional constraints (also required):" in prompt and "flags bit0" in prompt
+    reverify(cfg, [FakeExecutor("fakeR", TARGET_PC)], sym=sym)
+    s = summarize(cfg)
+    assert s["repair"]["completed_pairs"] == len(plan), s["repair"]
+    csv_path = export_audit_csv(cfg, n_per_arm=3)
+    import csv
+    rows = list(csv.DictReader(open(csv_path)))
+    for r in rows:
+        r["human"] = r["judge"]
+    with open(csv_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    s["audit"] = score_audit(str(csv_path))
+    assert s["audit"]["agreement_3way"] == 1.0
+    write_report(cfg, s)

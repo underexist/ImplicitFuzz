@@ -158,22 +158,37 @@ def cmd_seedgen(args) -> int:
 
 
 def cmd_analyze(args) -> int:
-    from .analysis.judges import export_audit_csv, run_omission_analysis
+    from .analysis.judges import export_audit_csv, run_omission_analysis, score_audit
     from .analysis.report import write_report
     from .analysis.stats import summarize
-    from .llm import make_client
+    from .llm import make_judge_client
+    from .util import write_json
     cfg = _cfg(args)
     if not args.skip_judge:
-        llm = make_client(cfg)
-        if cfg.llm.judge_model:
-            llm = llm.with_model(cfg.llm.judge_model)
-        run_omission_analysis(cfg, llm)
+        run_omission_analysis(cfg, make_judge_client(cfg))
     s = summarize(cfg)
+    if args.audit_score:
+        s["audit"] = score_audit(args.audit_score)
+        write_json(cfg.out / "analysis" / "summary.json", s)
     path = write_report(cfg, s)
     if args.audit:
         print("audit sample:", export_audit_csv(cfg))
     print(json.dumps(s["arms"], indent=1, default=str)[:4000])
     print(f"\nreport: {path}")
+    return 0
+
+
+def cmd_repair(args) -> int:
+    from . import repair
+    cfg = _cfg(args)
+    if args.action == "select":
+        repair.select(cfg, max_tasks=args.max, include_partial=args.include_partial)
+    else:
+        from .llm import make_client
+        from .vm import SSHExecutor
+        idx = [int(x) for x in args.vms.split(",")] if args.vms else range(len(cfg.vm.instances))
+        exes = [SSHExecutor(cfg.vm.instances[i], cfg.vm, i) for i in idx]
+        repair.run(cfg, make_client(cfg), exes, hours=args.hours)
     return 0
 
 
@@ -253,6 +268,13 @@ def main(argv=None) -> int:
     p = add("analyze", cmd_analyze, "omission judges + statistics + report")
     p.add_argument("--skip-judge", action="store_true")
     p.add_argument("--audit", action="store_true", help="export a CSV sample for human audit")
+    p.add_argument("--audit-score", default="", help="filled audit CSV -> judge/human agreement (kappa)")
+    p = add("repair", cmd_repair, "repair experiment: select FT failures | run ftr/ftx")
+    p.add_argument("action", choices=["select", "run"])
+    p.add_argument("--max", type=int, default=12)
+    p.add_argument("--include-partial", action="store_true")
+    p.add_argument("--vms", default="")
+    p.add_argument("--hours", type=float, default=None)
     add("status", cmd_status, "progress")
     p = add("probe-test", cmd_probe_test, "run a program with a target's probes and show the record")
     p.add_argument("--target", required=True)

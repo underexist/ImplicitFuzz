@@ -184,3 +184,16 @@ def test_dry_run(tmp_path):
     from implicitfuzz.dryrun import dry_run
     dry_run(tmp_path)
     assert (tmp_path / "run" / "analysis" / "REPORT.md").exists()
+
+
+def test_repair_text_and_audit(tmp_path):
+    from implicitfuzz.analysis.judges import score_audit
+    from implicitfuzz.analysis.stats import spearman
+    from implicitfuzz.repair import RESTORE_HEADER, build_repaired_text
+    t = build_repaired_text("note", [{"text": "flags bit0 clear"}])
+    assert RESTORE_HEADER in t and "- flags bit0 clear" in t
+    p = tmp_path / "a.csv"
+    p.write_text("arm,judge,human\nft,absent,absent\nft,full,full\nst,full,partial\nst,absent,full\n")
+    r = score_audit(str(p))
+    assert r["n"] == 4 and r["agreement_3way"] == 0.5 and r["agreement_absent_vs_present"] == 0.75
+    assert abs(spearman([1, 2, 3, 4], [10, 20, 30, 40]) - 1.0) < 1e-9

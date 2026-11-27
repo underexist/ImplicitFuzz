@@ -24,7 +24,10 @@ llm:
   temperature: null          # provider default (same as syz-aflow)
   max_output_tokens: 8192
   concurrency: 8
-  judge_model: ""            # "" = same model; a different (stronger) model reduces self-preference bias
+  # Omission judges. Prefer ANOTHER vendor's model (self-preference bias), e.g. an OpenAI-compatible endpoint:
+  judge_model: ""            # "" = same as model
+  judge_base_url: ""         # "" = same as base_url
+  judge_api_key_env: ""      # "" = same as api_key_env
 
 budget:                      # identical for every arm; seedgen gets tokens_per_task via -token-limit
   tokens_per_task: 1000000

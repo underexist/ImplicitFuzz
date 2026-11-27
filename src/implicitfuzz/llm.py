@@ -184,3 +184,15 @@ def make_client(cfg) -> LLMClient:
                      max_output_tokens=cfg.llm.max_output_tokens, timeout=cfg.llm.request_timeout,
                      max_retries=cfg.llm.max_retries, concurrency=cfg.llm.concurrency,
                      extra_body=cfg.llm.extra_body)
+
+
+def make_judge_client(cfg) -> LLMClient:
+    import os
+    base = cfg.llm.judge_base_url or cfg.llm.base_url
+    key_env = cfg.llm.judge_api_key_env or cfg.llm.api_key_env
+    key = os.environ.get(key_env, "")
+    if not key:
+        raise SystemExit(f"environment variable {key_env} is not set (judge)")
+    return LLMClient(base, key, cfg.llm.judge_model or cfg.llm.model, temperature=0.0,
+                     max_output_tokens=cfg.llm.max_output_tokens, timeout=cfg.llm.request_timeout,
+                     max_retries=cfg.llm.max_retries, concurrency=cfg.llm.concurrency)

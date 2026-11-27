@@ -22,8 +22,11 @@ ifz run -c configs/experiment.yaml --hours 24
 ifz seedgen prepare|run|collect -c configs/experiment.yaml
 ifz reverify -c configs/experiment.yaml
 ifz analyze -c configs/experiment.yaml --audit
+ifz repair select|run -c configs/experiment.yaml   # counterfactual: restore lost constraints vs plain re-run
+ifz analyze -c configs/experiment.yaml --audit-score runs/<exp>/analysis/audit_sample.csv
 ```
-Runbook (Chinese): [docs/EXPERIMENT.md](docs/EXPERIMENT.md).
+Experiment design and runbook (Chinese): [docs/EXPERIMENT.md](docs/EXPERIMENT.md);
+paper plan: [docs/PAPER_PLAN.md](docs/PAPER_PLAN.md); pre-registration: [targets/PREREGISTRATION.md](targets/PREREGISTRATION.md).
 
 ## Features
 
