@@ -18,6 +18,7 @@ from .budget import Budget
 from .constraints import SchemaError, render_structured, validate_handoff
 from .targets import Target
 from .tools import function_source, make_research_tools
+from .run_compat import configured_model, refuse_model_mismatch
 from .util import append_jsonl, extract_json_block, read_json, write_json
 
 
@@ -28,7 +29,9 @@ def extraction_path(out: Path, target_id: str, rep: int) -> Path:
 def run_extraction(cfg, llm, target: Target, rep: int, out: Path, log_path: Path | None = None) -> dict:
     path = extraction_path(out, target.id, rep)
     if path.exists():
-        return read_json(path)
+        rec = read_json(path)
+        refuse_model_mismatch(configured_model(cfg), rec.get("llm_model"), f"extraction {path}")
+        return rec
     b = cfg.budget
     # The extractor has its own cap (half the task budget) so a runaway search cannot starve generation.
     budget = Budget(max_tokens=b.tokens_per_task // 2, max_executions=0, max_parse_errors=0,
@@ -89,7 +92,7 @@ def run_extraction(cfg, llm, target: Target, rep: int, out: Path, log_path: Path
         ft_msgs.append({"role": "user", "content": "Write the handoff note now as plain text."})
 
     rec = {
-        "target": target.id, "rep": rep,
+        "target": target.id, "rep": rep, "llm_model": configured_model(cfg),
         "research": {"tokens": research_tokens, "wall": round(research_wall, 1),
                      "iterations": res.iterations, "stop_reason": res.stop_reason,
                      "tokens_by_role": dict(budget.tokens_by_role)},

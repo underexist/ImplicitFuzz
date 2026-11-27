@@ -132,6 +132,7 @@ def run_generation(cfg, llm, target, rep: int, arm: str, extraction: dict, execu
     final_ex = next((e for e in executions if e["id"] == final_id), None)
     result = {
         "task": tid, "arm": arm, "target": target.id, "rep": rep, "vm": executor.name,
+        "llm_model": cfg.llm.model,
         "stop_reason": res.stop_reason, "iterations": res.iterations,
         "final_program_id": final_id, "final_program": programs.get(final_id, ""), "give_up": give_up,
         "fallback_final": fallback, "reason": reason,

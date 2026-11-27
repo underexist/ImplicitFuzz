@@ -16,17 +16,29 @@ import subprocess
 import time
 from pathlib import Path
 
-from .targets import load_targets
+from .run_compat import seedgen_completion_errors
+from .targets import filter_targets, load_targets
 from .util import ensure_dir, iso, read_json, write_json
 
 WORKFLOW = "seed-gen-file-line"
+
+
+def _selected_targets(cfg, only_targets=None):
+    return filter_targets(load_targets(cfg.experiment.targets), only_targets)
+
+
+def _selected_reps(cfg, only_reps=None):
+    if only_reps is not None:
+        return list(only_reps)
+    return list(range(cfg.experiment.reps))
+
 
 
 def seedgen_dir(cfg) -> Path:
     return cfg.out / "seedgen"
 
 
-def prepare(cfg) -> None:
+def prepare(cfg, only_targets=None, only_reps=None) -> None:
     sg = cfg.seedgen
     if not sg.base_input or not Path(sg.base_input).exists():
         raise SystemExit("seedgen.base_input must point to a JSON with KernelRepo/KernelCommit/KernelConfig/"
@@ -38,11 +50,19 @@ def prepare(cfg) -> None:
             p = Path(v[1:])
             if not p.is_absolute():
                 base[k] = "@" + str((base_dir / p).resolve())
-    targets = load_targets(cfg.experiment.targets)
+    targets = _selected_targets(cfg, only_targets)
+    reps = _selected_reps(cfg, only_reps)
     root = ensure_dir(seedgen_dir(cfg))
     shared_cache = Path(sg.shared_workdir) / "cache" if sg.shared_workdir else None
-    for rep in range(cfg.experiment.reps):
+    for rep in reps:
         tdir = ensure_dir(root / f"rep{rep}" / "tasks")
+        expected = {f"{t.id}.json" for t in targets}
+        extra = sorted(p.name for p in tdir.glob("*.json") if p.name not in expected)
+        if extra:
+            raise SystemExit(
+                f"seedgen tasks dir {tdir} has unexpected files {extra}; "
+                f"use a fresh out_dir or remove them so only {sorted(expected)} remain"
+            )
         wd = ensure_dir(root / f"rep{rep}" / "workdir")
         for t in targets:
             task = dict(base)
@@ -56,9 +76,9 @@ def prepare(cfg) -> None:
                 link = cache / entry.name
                 if not link.exists():
                     os.symlink(entry.resolve(), link)
-        elif rep > 0:
+        elif rep != (reps[0] if reps else 0):
             print(f"note: no seedgen.shared_workdir; rep{rep} will share rep0's kernel build when it starts")
-    print(f"prepared {len(targets)} targets x {cfg.experiment.reps} reps under {root}")
+    print(f"prepared {len(targets)} targets x {len(reps)} reps under {root}")
 
 
 def link_shared_cache(src: Path, dst: Path) -> None:
@@ -86,12 +106,14 @@ def _cmd(cfg, rep: int) -> list[str]:
     return cmd
 
 
-def run(cfg, hours: float | None = None, reps: list[int] | None = None) -> None:
+def run(cfg, hours: float | None = None, reps: list[int] | None = None, only_targets=None) -> int:
     deadline = time.time() + hours * 3600 if hours else None
     root = seedgen_dir(cfg)
-    for rep in (reps if reps is not None else range(cfg.experiment.reps)):
+    worst = 0
+    for rep in _selected_reps(cfg, reps):
         if deadline and time.time() >= deadline:
             print("[seedgen] deadline reached, not starting further reps")
+            worst = worst or 1
             break
         if rep > 0 and not cfg.seedgen.shared_workdir:
             link_shared_cache(root / "rep0" / "workdir" / "cache", root / f"rep{rep}" / "workdir" / "cache")
@@ -100,10 +122,16 @@ def run(cfg, hours: float | None = None, reps: list[int] | None = None) -> None:
         print(f"[{iso()}] seedgen rep{rep}: {' '.join(shlex.quote(c) for c in cmd)}\n  log: {log}")
         env = {**os.environ, **{k: str(v) for k, v in cfg.seedgen.env.items()}}
         if cfg.seedgen.provider == "openai":
-            # same endpoint/key as the own arms unless overridden in seedgen.env
+            # Existing process-environment credentials win over llm: (setdefault).
+            base_from_env = "OPENAI_BASE_URL" in os.environ or "OPENAI_BASE_URL" in cfg.seedgen.env
+            key_from_env = "OPENAI_API_KEY" in os.environ or "OPENAI_API_KEY" in cfg.seedgen.env
             env.setdefault("OPENAI_BASE_URL", cfg.llm.base_url)
             if cfg.api_key() and not env.get("OPENAI_API_KEY"):
                 env["OPENAI_API_KEY"] = cfg.api_key()
+            model = cfg.seedgen.model or cfg.llm.model
+            print(f"[seedgen] provider=openai model={model} endpoint={env.get('OPENAI_BASE_URL')} "
+                  f"endpoint_source={'env/seedgen.env' if base_from_env else 'llm.base_url'} "
+                  f"key_source={'env/seedgen.env' if key_from_env else 'llm.api_key_env'}")
         with open(log, "a") as lf:
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             try:
@@ -119,6 +147,9 @@ def run(cfg, hours: float | None = None, reps: list[int] | None = None) -> None:
                 p.wait(timeout=600)
                 raise
         print(f"[{iso()}] seedgen rep{rep} exited rc={p.returncode}")
+        if p.returncode:
+            worst = p.returncode if p.returncode > 0 else 1
+    return worst
 
 
 def _trajectory_spans(html_path: Path) -> list[dict]:
@@ -136,11 +167,13 @@ def _trajectory_spans(html_path: Path) -> list[dict]:
         return []
 
 
-def collect(cfg) -> list[dict]:
-    targets = {t.id for t in load_targets(cfg.experiment.targets)}
+def collect(cfg, only_targets=None, only_reps=None) -> list[dict]:
+    selected = _selected_targets(cfg, only_targets)
+    targets = {t.id for t in selected}
+    reps = _selected_reps(cfg, only_reps)
     root = seedgen_dir(cfg)
     results = []
-    for rep in range(cfg.experiment.reps):
+    for rep in reps:
         traj = root / f"rep{rep}" / "workdir" / "trajectories"
         for state in ("success", "giveup", "error"):
             for p in sorted((traj / state).glob("*.json")) if (traj / state).exists() else []:
@@ -166,4 +199,6 @@ def collect(cfg) -> list[dict]:
                 })
     write_json(root / "results.json", results)
     print(f"collected {len(results)} seedgen results -> {root / 'results.json'}")
+    for e in seedgen_completion_errors(results, selected, reps):
+        print(f"[seedgen] incomplete: {e}")
     return results

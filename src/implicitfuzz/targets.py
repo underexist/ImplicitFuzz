@@ -97,3 +97,18 @@ def load_targets(path: str) -> list[Target]:
         seen.add(t.id)
         out.append(t)
     return out
+
+
+def filter_targets(targets: list[Target], only_targets: list[str] | None = None) -> list[Target]:
+    """Return the targets list, optionally restricted to a set of ids (original order)."""
+    if not only_targets:
+        return list(targets)
+    wanted = [x.strip() for x in only_targets if str(x).strip()]
+    if not wanted:
+        return list(targets)
+    have = {t.id for t in targets}
+    missing = [i for i in wanted if i not in have]
+    if missing:
+        raise ValueError("unknown target id(s): " + ", ".join(missing))
+    wanted_set = set(wanted)
+    return [t for t in targets if t.id in wanted_set]

@@ -137,14 +137,18 @@ def cmd_check_env(args) -> int:
 
 def cmd_run(args) -> int:
     from .llm import make_client
+    from .run_compat import IncompatibleRunError
     from .runner import run_experiment
     from .vm import make_pool
     cfg = _cfg(args)
     llm = make_client(cfg)
     pool = make_pool(cfg, cfg.experiment.arms)
-    run_experiment(cfg, llm, pool, hours=args.hours,
-                   only_targets=args.targets.split(",") if args.targets else None)
-    return 0
+    try:
+        return run_experiment(cfg, llm, pool, hours=args.hours,
+                              only_targets=args.targets.split(",") if args.targets else None)
+    except IncompatibleRunError as e:
+        print(f"error: {e}")
+        return 1
 
 
 def cmd_reverify(args) -> int:
@@ -159,15 +163,25 @@ def cmd_reverify(args) -> int:
 
 def cmd_seedgen(args) -> int:
     from . import seedgen_baseline as sg
+    from .run_compat import seedgen_completion_errors
     cfg = _cfg(args)
+    only_targets = args.targets.split(",") if getattr(args, "targets", "") else None
+    only_reps = [int(r) for r in args.reps.split(",")] if args.reps else None
     if args.action == "prepare":
-        sg.prepare(cfg)
-    elif args.action == "run":
-        sg.run(cfg, hours=args.hours, reps=[int(r) for r in args.reps.split(",")] if args.reps else None)
-    elif args.action == "collect":
-        sg.collect(cfg)
-    elif args.action == "print-cmd":
-        for rep in range(cfg.experiment.reps):
+        sg.prepare(cfg, only_targets=only_targets, only_reps=only_reps)
+        return 0
+    if args.action == "run":
+        return sg.run(cfg, hours=args.hours, reps=only_reps, only_targets=only_targets)
+    if args.action == "collect":
+        results = sg.collect(cfg, only_targets=only_targets, only_reps=only_reps)
+        errors = seedgen_completion_errors(
+            results,
+            sg._selected_targets(cfg, only_targets),
+            sg._selected_reps(cfg, only_reps),
+        )
+        return 1 if errors else 0
+    if args.action == "print-cmd":
+        for rep in sg._selected_reps(cfg, only_reps):
             print(" ".join(sg._cmd(cfg, rep)))
     return 0
 
@@ -303,6 +317,7 @@ def main(argv=None) -> int:
     p.add_argument("action", choices=["prepare", "run", "collect", "print-cmd"])
     p.add_argument("--hours", type=float, default=None)
     p.add_argument("--reps", default="")
+    p.add_argument("--targets", default="", help="comma-separated subset of target ids (same as ifz run)")
     p = add("analyze", cmd_analyze, "omission judges + statistics + report")
     p.add_argument("--target-strata", type=Path, help="pre-registered JSON annotations for evidence reports")
     p.add_argument("--evidence-only", action="store_true", help="offline reviewed evidence tables")

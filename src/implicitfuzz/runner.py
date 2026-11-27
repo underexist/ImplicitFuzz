@@ -22,7 +22,8 @@ from .extractor import extraction_path, run_extraction
 from .generator import load_syntax_doc, run_generation, task_id
 from .oracle import build_record, judge, probe_script
 from .symbolize import Symbolizer
-from .targets import load_targets
+from .run_compat import IncompatibleRunError, arm_completion_errors, write_config_snapshot
+from .targets import filter_targets, load_targets
 from .util import append_jsonl, ensure_dir, iso, read_json, write_json
 
 
@@ -43,20 +44,16 @@ def make_symbolizer(cfg):
 
 
 def run_experiment(cfg, llm, pool, *, hours: float | None = None, only_targets: list[str] | None = None,
-                   sym=None, stop: Stop | None = None) -> None:
+                   sym=None, stop: Stop | None = None) -> int:
     out = ensure_dir(cfg.out)
-    targets = load_targets(cfg.experiment.targets)
-    if only_targets:
-        targets = [t for t in targets if t.id in only_targets]
+    targets = filter_targets(load_targets(cfg.experiment.targets), only_targets)
     arms = cfg.experiment.arms
     reps = cfg.experiment.reps
     sym = sym if sym is not None else make_symbolizer(cfg)
     syntax_doc = load_syntax_doc(cfg.syzkaller.dir)
     stop = stop or Stop(time.time() + hours * 3600 if hours else None)
     status_path = out / "status.jsonl"
-    write_json(out / "config_snapshot.json", {"config_path": cfg.path, "started": iso(),
-                                              "targets": [t.id for t in targets], "arms": arms, "reps": reps,
-                                              "llm_model": cfg.llm.model, "budget": cfg.budget.__dict__})
+    write_config_snapshot(out, cfg, targets, arms, reps)
 
     def _sigint(signum, frame):
         print("\n[ifz] stop requested: no new tasks will start; running tasks finish their budget")
@@ -143,7 +140,14 @@ def run_experiment(cfg, llm, pool, *, hours: float | None = None, only_targets: 
         for th in threads:
             th.join()
     ex_pool.shutdown(wait=False, cancel_futures=True)
+    errors = arm_completion_errors(out, targets, arms, reps)
+    if errors:
+        for e in errors:
+            print(f"[ifz] incomplete: {e}")
+        print(f"[ifz] experiment loop finished at {iso()} with {len(errors)} completion error(s)")
+        return 1
     print(f"[ifz] experiment loop finished at {iso()}")
+    return 0
 
 
 def _safe_extract(cfg, llm, t, rep, out, log_path, stop):
@@ -154,6 +158,8 @@ def _safe_extract(cfg, llm, t, rep, out, log_path, stop):
         print(f"[{iso()}] extraction {t.id} rep{rep}: st_valid={rec['st']['valid']} "
               f"tokens={rec['research']['tokens']}")
         return rec
+    except IncompatibleRunError:
+        raise
     except Exception:  # noqa: BLE001
         append_jsonl(log_path, {"target": t.id, "rep": rep, "ev": "extract_crash", "tb": traceback.format_exc()})
         print(f"extraction crashed for {t.id} rep{rep}:\n{traceback.format_exc()[-1500:]}")

@@ -128,6 +128,60 @@ def test_function_source(tmp_path):
     assert start == 3 and end == 9 and "foo(int x)" in src
 
 
+
+def test_budget_zero_execution_caps_do_not_exhaust():
+    """Extractor sets max_executions=max_parse_errors=0 so it cannot run programs.
+    That must not trip exhausted() at the start of the research loop."""
+    b = Budget(max_tokens=10 ** 6, max_executions=0, max_parse_errors=0, max_wall_seconds=1000)
+    assert b.exhausted() == ""
+    assert b.can_execute() is False
+
+    # Positive caps still mean "stop when used up".
+    used = Budget(max_tokens=10 ** 6, max_executions=2, max_parse_errors=3, max_wall_seconds=1000)
+    assert used.exhausted() == ""
+    assert used.can_execute() is True
+    used.executions = 2
+    assert used.exhausted() == "executions"
+    assert used.can_execute() is False
+
+    parse = Budget(max_tokens=10 ** 6, max_executions=2, max_parse_errors=3, max_wall_seconds=1000)
+    parse.parse_errors = 3
+    assert parse.exhausted() == "parse_errors"
+    assert parse.can_execute() is False
+
+    under = Budget(max_tokens=10 ** 6, max_executions=2, max_parse_errors=3, max_wall_seconds=1000)
+    under.executions = 1
+    under.parse_errors = 2
+    assert under.exhausted() == ""
+    assert under.can_execute() is True
+
+
+def test_agent_zero_execution_cap_does_not_prompt_budget_exhausted():
+    """Fake read-only extraction: first request has no BUDGET EXHAUSTED; after one
+    read-only tool call the agent can continue to a next round."""
+    seen = {"n": 0, "first_has_budget": None}
+
+    def script(messages, tools):
+        seen["n"] += 1
+        blob = "\n".join(m.get("content") or "" for m in messages if isinstance(m.get("content"), str))
+        if seen["n"] == 1:
+            seen["first_has_budget"] = "BUDGET EXHAUSTED" in blob
+            return "", [("read_kernel_file", {"path": "io_uring/io_uring.c"})]
+        return "", [("research_done", {})]
+
+    b = Budget(max_tokens=10 ** 6, max_executions=0, max_parse_errors=0, max_wall_seconds=1000)
+    agent = Agent(FakeLLM(script), "extractor", "sys", [
+        Tool("read_kernel_file", "read-only", obj_schema({"path": {"type": "string"}}, ["path"]),
+             lambda a: "ok: source text"),
+        Tool("research_done", "", obj_schema({}), lambda a: "ok", terminal=True)], b)
+    r = agent.run("go")
+    assert seen["first_has_budget"] is False
+    assert r.stop_reason == "terminal"
+    assert r.iterations == 2
+    assert all("BUDGET EXHAUSTED" not in (m.get("content") or "") for m in r.messages if m["role"] == "user")
+    assert b.can_execute() is False
+
+
 def test_agent_loop_terminal_and_budget():
     calls = {"n": 0}
 

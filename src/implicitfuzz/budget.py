@@ -35,9 +35,12 @@ class Budget:
             return "tokens"
         if self.elapsed() >= self.max_wall_seconds:
             return "wall"
-        if self.executions >= self.max_executions:
+        # A zero cap means "this meter is unused" (e.g. the extractor disables
+        # program execution). Only treat executions/parse_errors as exhausted
+        # when the cap is positive; otherwise 0 >= 0 would stop the research loop.
+        if self.max_executions > 0 and self.executions >= self.max_executions:
             return "executions"
-        if self.parse_errors >= self.max_parse_errors:
+        if self.max_parse_errors > 0 and self.parse_errors >= self.max_parse_errors:
             return "parse_errors"
         return ""
 
