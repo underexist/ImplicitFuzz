@@ -13,12 +13,15 @@ from implicitfuzz.budget import Budget
 from implicitfuzz.run_compat import (
     IncompatibleRunError,
     arm_completion_errors,
+    record_evaluable,
     seedgen_completion_errors,
+    seedgen_pre_model_failure,
     write_config_snapshot,
 )
-from implicitfuzz.seedgen_baseline import collect, prepare
+from implicitfuzz.seedgen_baseline import collect, prepare, run
 from implicitfuzz.targets import Target, filter_targets
 from implicitfuzz.util import append_jsonl, write_json
+from implicitfuzz.vm import ExecResult, finalize_exec_result
 
 
 def _budget():
@@ -151,3 +154,107 @@ def test_generator_positive_execution_budget_still_works():
     assert b.exhausted() == "" and b.can_execute() is True
     b.executions = 2
     assert b.exhausted() == "executions" and b.can_execute() is False
+
+
+def test_exec_rc0_without_call_records_is_not_ok():
+    res = ExecResult(vm="vm0", returncode=0, stdout_tail="ok", stderr_tail="", calls=[], cover={})
+    res.ok = True
+    finalize_exec_result(res, "getpid()\n")
+    assert res.ok is False
+    assert res.returncode == 0
+    res2 = ExecResult(vm="vm0", returncode=0, stdout_tail="", stderr_tail="", calls=[], cover={})
+    res2.ok = True
+    finalize_exec_result(res2, "\n")
+    assert res2.ok is True
+    res3 = ExecResult(vm="vm0", returncode=0, stdout_tail="", stderr_tail="",
+                      calls=[{"idx": 0, "ok": True}], cover={"0": [1]})
+    finalize_exec_result(res3, "getpid()\n")
+    assert res3.ok is True
+
+
+def test_seedgen_pre_model_error_is_not_evaluable():
+    rec = {"arm": "seedgen", "state": "error", "seed_syz": "", "tokens": 0,
+           "error": "git fetch --force --tags 8efdd6c6 exit 128", "final_program": ""}
+    assert seedgen_pre_model_failure(rec) is True
+    assert record_evaluable(rec) is False
+    ran = dict(rec, tokens=100, error="", state="giveup")
+    assert seedgen_pre_model_failure(ran) is False
+    assert record_evaluable(ran) is True
+
+
+def test_guest_without_call_records_is_not_evaluable():
+    rec = {
+        "arm": "ft", "n_executions": 1,
+        "executions": [{"oracle": {"executed": False, "n_pcs": 0}}],
+        "final_online": {"executed": False},
+        "final_program": "getpid()",
+    }
+    assert record_evaluable(rec) is False
+    rec["executions"][0]["oracle"]["executed"] = True
+    rec["final_online"]["executed"] = True
+    assert record_evaluable(rec) is True
+
+
+def test_seedgen_run_refilters_prepared_tasks(tmp_path):
+    from unittest.mock import patch
+
+    targets = _targets_yaml(tmp_path / "targets.yaml")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({
+        "Syzkaller": "/syz", "KernelRepo": "https://example", "KernelCommit": "abc",
+        "KernelConfig": "@/cfg", "Image": "/img", "Type": "qemu",
+        "VM": {}, "TargetOS": "linux", "TargetArch": "amd64",
+    }))
+    out = tmp_path / "run"
+    cfg = _llm_cfg("deepseek-flash", out, targets, reps=1, base_input=str(base))
+    cfg.seedgen = SimpleNamespace(
+        base_input=str(base), shared_workdir="", syz_aflow="/bin/true",
+        provider="dummy", parallel=1, token_limit=100, model="deepseek-flash",
+        extra_args=[], syz_env="", env={},
+    )
+    prepare(cfg, only_targets=["t1", "t2"], only_reps=[0])
+    seen = {}
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            seen["cmd"] = cmd
+            inp = Path(cmd[cmd.index("-input") + 1])
+            seen["input_dir"] = inp
+            seen["tasks"] = sorted(p.name for p in inp.glob("*.json"))
+            self.pid = 0
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+    with patch("implicitfuzz.seedgen_baseline.subprocess.Popen", FakePopen):
+        rc = run(cfg, reps=[0], only_targets=["t2"])
+    assert rc == 0
+    assert seen["tasks"] == ["t2.json"]
+    assert seen["input_dir"].name == "tasks-selected"
+    original = {p.name for p in (out / "seedgen" / "rep0" / "tasks").glob("*.json")}
+    assert original == {"t1.json", "t2.json"}
+
+
+def test_seedgen_collect_merges_instead_of_overwrite(tmp_path):
+    targets = _targets_yaml(tmp_path / "targets.yaml")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({
+        "Syzkaller": "/syz", "KernelRepo": "https://example", "KernelCommit": "abc",
+        "KernelConfig": "@/cfg", "Image": "/img", "Type": "qemu",
+        "VM": {}, "TargetOS": "linux", "TargetArch": "amd64",
+    }))
+    out = tmp_path / "run"
+    cfg = _llm_cfg("deepseek-flash", out, targets, reps=1, base_input=str(base))
+    prepare(cfg, only_targets=["t1", "t2"], only_reps=[0])
+    traj = out / "seedgen" / "rep0" / "workdir" / "trajectories" / "success"
+    traj.mkdir(parents=True)
+    write_json(traj / "t1.json", {"id": "t1", "state": "success", "outputs": {"SeedSyz": "a()"}})
+    write_json(traj / "t2.json", {"id": "t2", "state": "success", "outputs": {"SeedSyz": "b()"}})
+    collect(cfg, only_targets=["t1", "t2"], only_reps=[0])
+    write_json(traj / "t2.json", {"id": "t2", "state": "success", "outputs": {"SeedSyz": "c()"}})
+    collect(cfg, only_targets=["t2"], only_reps=[0])
+    recs = {r["target"]: r for r in json.loads((out / "seedgen" / "results.json").read_text())}
+    assert set(recs) == {"t1", "t2"}
+    assert recs["t1"]["seed_syz"] == "a()"
+    assert recs["t2"]["seed_syz"] == "c()"

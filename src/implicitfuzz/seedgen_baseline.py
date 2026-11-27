@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import shlex
 import signal
 import subprocess
 import time
 from pathlib import Path
 
-from .run_compat import seedgen_completion_errors
+from .run_compat import seedgen_completion_errors, seedgen_pre_model_failure
 from .targets import filter_targets, load_targets
 from .util import ensure_dir, iso, read_json, write_json
 
@@ -95,10 +96,10 @@ def link_shared_cache(src: Path, dst: Path) -> None:
             print(f"[seedgen] {dst.parent.parent.name}: sharing cache/{entry.name} from {src.parent.parent.name}")
 
 
-def _cmd(cfg, rep: int) -> list[str]:
+def _cmd(cfg, rep: int, input_dir=None) -> list[str]:
     sg = cfg.seedgen
     root = seedgen_dir(cfg) / f"rep{rep}"
-    cmd = [sg.syz_aflow, "-workflow", WORKFLOW, "-provider", sg.provider, "-input", str(root / "tasks"), "-workdir", str(root / "workdir"),
+    cmd = [sg.syz_aflow, "-workflow", WORKFLOW, "-provider", sg.provider, "-input", str(input_dir or (root / "tasks")), "-workdir", str(root / "workdir"),
            "-parallel", str(sg.parallel), "-token-limit", str(sg.token_limit or cfg.budget.tokens_per_task),
            "-model", sg.model or cfg.llm.model, *sg.extra_args]
     if sg.syz_env:
@@ -117,7 +118,25 @@ def run(cfg, hours: float | None = None, reps: list[int] | None = None, only_tar
             break
         if rep > 0 and not cfg.seedgen.shared_workdir:
             link_shared_cache(root / "rep0" / "workdir" / "cache", root / f"rep{rep}" / "workdir" / "cache")
-        cmd = _cmd(cfg, rep)
+        tasks = root / f"rep{rep}" / "tasks"
+        input_dir = tasks
+        if only_targets is not None:
+            wanted = {t.id for t in _selected_targets(cfg, only_targets)}
+            staged = root / f"rep{rep}" / "tasks-selected"
+            if staged.exists():
+                shutil.rmtree(staged)
+            staged.mkdir(parents=True)
+            present = {p.stem for p in tasks.glob("*.json")}
+            missing = sorted(wanted - present)
+            if missing:
+                print(f"[seedgen] run --targets missing prepared tasks: {missing}")
+                worst = worst or 2
+                continue
+            for p in tasks.glob("*.json"):
+                if p.stem in wanted:
+                    shutil.copy2(p, staged / p.name)
+            input_dir = staged
+        cmd = _cmd(cfg, rep, input_dir)
         log = root / f"rep{rep}" / "syz-aflow.log"
         print(f"[{iso()}] seedgen rep{rep}: {' '.join(shlex.quote(c) for c in cmd)}\n  log: {log}")
         env = {**os.environ, **{k: str(v) for k, v in cfg.seedgen.env.items()}}
@@ -187,7 +206,7 @@ def collect(cfg, only_targets=None, only_reps=None) -> list[dict]:
                              + (s.get("OutputThoughtsTokens") or 0) for s in spans if s.get("Type") == "llm")
                 analyzer = [s.get("Reply") or s.get("Results") or "" for s in spans
                             if s.get("Name") == "reachability-analyzer" and s.get("Type") in ("agent", "tool")]
-                results.append({
+                rec = {
                     "task": f"seedgen__{tid}__rep{rep}", "arm": "seedgen", "target": tid, "rep": rep,
                     "state": r.get("state", state), "seed_syz": o.get("SeedSyz", ""),
                     "pc_success": bool(o.get("Success")), "give_up": bool(o.get("GiveUp")),
@@ -196,9 +215,20 @@ def collect(cfg, only_targets=None, only_reps=None) -> list[dict]:
                     "analyzer_handoffs": [a for a in analyzer if a],
                     "n_code_fixer_calls": sum(1 for s in spans if s.get("Name") == "code-fixer"
                                               and s.get("Type") == "tool"),
-                })
-    write_json(root / "results.json", results)
-    print(f"collected {len(results)} seedgen results -> {root / 'results.json'}")
+                }
+                rec["evaluable"] = not seedgen_pre_model_failure(rec)
+                if not rec["evaluable"]:
+                    rec["infra_fault"] = rec.get("error") or "failure before any model call"
+                results.append(rec)
+    dest = root / "results.json"
+    if dest.exists() and (only_targets is not None or only_reps is not None):
+        prev = read_json(dest)
+        if not isinstance(prev, list):
+            prev = []
+        replace = {(row.get("target"), row.get("rep")) for row in results}
+        results = [row for row in prev if (row.get("target"), row.get("rep")) not in replace] + results
+    write_json(dest, results)
+    print(f"collected {len(results)} seedgen results -> {dest}")
     for e in seedgen_completion_errors(results, selected, reps):
         print(f"[seedgen] incomplete: {e}")
     return results

@@ -11,6 +11,7 @@ from .budget import Budget
 from .extractor import handoff_for_arm
 from .oracle import build_record, judge, probe_script
 from .tools import function_source, make_research_tools
+from .run_compat import record_evaluable
 from .util import append_jsonl, write_json
 from .verifier import run_verifier
 
@@ -145,6 +146,9 @@ def run_generation(cfg, llm, target, rep: int, arm: str, extraction: dict, execu
         "executions": [{k: e[k] for k in ("id", "t", "tokens", "oracle", "verifier_goal_satisfied",
                                           "verifier_constraints", "kernel_warnings")} for e in executions],
     }
+    result["evaluable"] = record_evaluable(result)
+    if not result["evaluable"]:
+        result["infra_fault"] = "guest produced no executed call records"
     write_json(out / "transcripts" / f"{tid}.json", res.messages)
     write_json(out / "results" / f"{tid}.json", result)
     return result

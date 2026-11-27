@@ -9,6 +9,7 @@ from pathlib import Path
 from .review_protocol import (ArchiveCitations, constraint_kind, intervention_kind, paired_table,
                               repair_material, target_tables)
 from .stats import mcnemar_exact
+from ..run_compat import record_evaluable
 from ..util import read_json, read_jsonl, write_json
 
 
@@ -141,7 +142,9 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
             run_index.append(dict(arm=key[0], target=key[1], rep=key[2], index=index,
                                   run_hash=fingerprint(run), label=label))
         r = results.get(key)
-        if r is not None and r.get("stop_reason") == "budget:wall" and not r.get("final_program"):
+        if r is not None and not record_evaluable(r):
+            status = "infra_fault"
+        elif r is not None and r.get("stop_reason") == "budget:wall" and not r.get("final_program"):
             status = "timeout"
         elif r is not None and not r.get("final_program", r.get("seed_syz", "")):
             status = "no_output"
@@ -176,8 +179,12 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
     by_arm = defaultdict(Counter)
     for (arm, _, _), status in outcomes.items():
         by_arm[arm][status] += 1
+    def _method_n(c):
+        return sum(v for k, v in c.items() if k != "infra_fault")
+
     arms = {arm: dict(observed_started=sum(c.values()), outcomes=dict(c),
-                      confirmed_rate=c["valid"] / sum(c.values())) for arm, c in by_arm.items()}
+                      confirmed_rate=(c["valid"] / _method_n(c)) if _method_n(c) else None)
+            for arm, c in by_arm.items()}
     audited = reviews.get("constraints", [])
     provenance_counts, by_kind = provenance(out, audited)
     repair = repair_counts(out, audited, outcomes)
@@ -186,8 +193,11 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
         ex = read_json(p)
         inputs.append(dict(target=ex["target"], rep=ex["rep"],
                            input_hash=fingerprint({k: ex.get(k) for k in ("transcript", "ft", "st")})))
-    report = dict(arms=arms, repair=repair, ft_st=paired_table(outcomes),
-                  ft_st_by_target_stratum=target_tables(outcomes, register),
+    method_outcomes = {k: s for k, s in outcomes.items() if s != "infra_fault"}
+    infra_faults = [dict(arm=a, target=t, rep=n) for (a, t, n), s in outcomes.items() if s == "infra_fault"]
+    report = dict(arms=arms, repair=repair, ft_st=paired_table(method_outcomes),
+                  ft_st_by_target_stratum=target_tables(method_outcomes, register),
+                  infra_faults=infra_faults,
                   target_register_hash=fingerprint(register) if strata_path else None,
                   review_hash=fingerprint(reviews) if review_path else None,
                   pc_reached_replays_by_state=dict(pc_state),

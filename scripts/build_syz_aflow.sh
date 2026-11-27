@@ -9,17 +9,23 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 SYZ=${SYZ:?set SYZ to the pinned syzkaller checkout}
 WT=${WT:-$(dirname "$SYZ")/syzkaller-aflow-openai}
 PATCH=$HERE/patches/syzkaller-d305-openai-provider.patch
+FETCH_PATCH=$HERE/patches/syzkaller-d305-fetch-requested-ref.patch
 [ -f "${SYZ_ENV:-$(dirname "$SYZ")/env.sh}" ] && . "${SYZ_ENV:-$(dirname "$SYZ")/env.sh}" || true
 
 if [ ! -d "$WT" ]; then
   git -C "$SYZ" worktree add --detach "$WT" HEAD
 fi
 cd "$WT"
-if git apply --check "$PATCH" 2>/dev/null; then
-  git apply "$PATCH"
-else
-  echo "patch already applied or does not apply; continuing" >&2
-fi
+apply_patch() {
+  local p=$1
+  if git apply --check "$p" 2>/dev/null; then
+    git apply "$p"
+  else
+    echo "patch $(basename "$p") already applied or does not apply; continuing" >&2
+  fi
+}
+apply_patch "$PATCH"
+apply_patch "$FETCH_PATCH"
 go test ./pkg/aflow/backend/openai/
 go build -o syz-aflow ./tools/syz-aflow
 ./syz-aflow 2>&1 | head -3 || true

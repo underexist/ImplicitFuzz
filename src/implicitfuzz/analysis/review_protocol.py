@@ -28,7 +28,9 @@ class ArchiveCitations:
 
 
 def paired_table(outcomes):
-    groups = {arm: {(t, n): s for (a, t, n), s in outcomes.items() if a == arm}
+    """Paired FT/ST method outcomes. Infrastructure faults are omitted."""
+    groups = {arm: {(t, n): s for (a, t, n), s in outcomes.items()
+                    if a == arm and s != "infra_fault"}
               for arm in ("ft", "st")}
     ft, st = groups["ft"], groups["st"]
     pairs = ft.keys() & st.keys()

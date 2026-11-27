@@ -107,3 +107,40 @@ def seedgen_completion_errors(results: list[dict], targets, reps) -> list[str]:
             if (tid, rep) not in have:
                 errors.append(f"missing record: arm=seedgen target={tid} rep={rep}")
     return errors
+
+
+def seedgen_pre_model_failure(rec: dict) -> bool:
+    """True when SeedGen failed before any model call (no tokens, empty seed)."""
+    if rec.get("evaluable") is False:
+        return True
+    if rec.get("evaluable") is True:
+        return False
+    tokens = rec.get("tokens") or 0
+    seed = rec.get("final_program") or rec.get("seed_syz") or ""
+    failed = bool(rec.get("error")) or rec.get("state") == "error"
+    return bool(failed) and not tokens and not seed
+
+
+def record_evaluable(rec: dict) -> bool:
+    """Whether infrastructure was sufficient to evaluate the method.
+
+    A model that ran and exhausted budget with no seed is evaluable (method
+    failure). A failure before the model ran, or a guest that never produced
+    call records for a program that should have them, is not.
+    """
+    if rec.get("evaluable") is False:
+        return False
+    if rec.get("evaluable") is True:
+        return True
+    arm = rec.get("arm")
+    if arm == "seedgen" or "seed_syz" in rec or rec.get("state") in ("error", "success", "giveup"):
+        return not seedgen_pre_model_failure(rec)
+    execs = rec.get("executions") or []
+    if any((e.get("oracle") or {}).get("executed") for e in execs):
+        return True
+    online = rec.get("final_online") or {}
+    if online.get("executed"):
+        return True
+    if execs or rec.get("n_executions"):
+        return False
+    return True

@@ -1,0 +1,42 @@
+--- a/pkg/vcs/git.go	2026-11-28 05:52:21.782433855 +0800
++++ b/pkg/vcs/git.go	2026-11-28 05:52:21.833434062 +0800
+@@ -186,22 +186,31 @@
+ 	repoHash := hash.String([]byte(repo))
+ 	// Ignore error as we can double add the same remote and that will fail.
+ 	git.Run("remote", "add", repoHash, repo)
+-	fetchArgs := []string{"fetch", "--force", "--tags", repoHash}
+-	if commit != "" && gitFullHashRe.MatchString(commit) {
+-		// This trick only works with full commit hashes.
++	// Fetch the requested commit, tag, or branch when one is given.
++	// A bare `git fetch --tags` of a remote as large as linux.git is slow
++	// and can fail before any object of interest is obtained (exit 128,
++	// empty FETCH_HEAD). CheckoutBranch already fetches a single ref;
++	// do the same here. A full hash is still passed as a refspec so
++	// fetch can request that object directly.
++	fetchArgs := []string{"fetch", "--force", repoHash}
++	if commit != "" {
+ 		fetchArgs = append(fetchArgs, commit)
++	} else {
++		fetchArgs = append(fetchArgs, "--tags")
+ 	}
+ 	_, err := git.Run(fetchArgs...)
+ 	if err != nil {
+ 		var verbose *osutil.VerboseError
+ 		if errors.As(err, &verbose) &&
+ 			bytes.Contains(verbose.Output, []byte("error: cannot lock ref")) {
+-			// It can happen that the fetched repo has tags names that conflict
++			// It can happen that the fetched repo has tag names that conflict
+ 			// with the ones already present in the repository.
+-			// Try to fetch more, but this time prune tags, it should help.
+-			// The --prune-tags option will remove all tags that are not present
+-			// in this remote repo, so don't do it always. Only when necessary.
+-			_, err = git.Run("fetch", "--force", "--tags", "--prune", "--prune-tags", repoHash)
++			// Try again, this time pruning tags, only when we were fetching tags.
++			if commit == "" {
++				_, err = git.Run("fetch", "--force", "--tags", "--prune", "--prune-tags", repoHash)
++			} else {
++				_, err = git.Run("fetch", "--force", "--prune", repoHash, commit)
++			}
+ 		}
+ 	}
+ 	return err

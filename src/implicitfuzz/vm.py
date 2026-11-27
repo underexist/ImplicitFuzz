@@ -193,7 +193,26 @@ class SSHExecutor:
         if "@@IFZ END" not in out:
             res.vm_error = f"ssh rc={p.returncode}: {(p.stderr or out)[-1500:]}"
         parse_remote_output(out, res)
+        finalize_exec_result(res, program)
         return res
+
+
+def finalize_exec_result(res: ExecResult, program: str = "") -> ExecResult:
+    """Decide whether an execution is usable as a method observation.
+
+    Process exit code 0 is not proof the test program ran. A program that
+    contains syscall lines (for example getpid()) must produce per-call
+    records, otherwise the result is not ok even when syz-execprog exited 0.
+    """
+    n_calls = count_program_calls(program) if program else 0
+    if res.parse_error or res.vm_error:
+        res.ok = False
+        return res
+    if n_calls > 0:
+        res.ok = bool(res.calls)
+        return res
+    res.ok = bool(res.calls) or res.returncode == 0
+    return res
 
 
 def parse_remote_output(out: str, res: ExecResult) -> None:

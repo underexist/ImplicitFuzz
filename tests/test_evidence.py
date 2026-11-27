@@ -150,3 +150,34 @@ class TestEvidence(TestCase):
             write_json(path, dict(first_candidates=[dict(vote, program_id="P2")]))
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 summarize_evidence(out, path)
+
+
+def test_infra_fault_excluded_from_method_comparison(tmp_path):
+    from implicitfuzz.analysis.evidence import summarize_evidence
+    out = Path(tmp_path)
+    execs = [{"id": "p0", "oracle": {"executed": False, "n_pcs": 0, "pc_hit": False, "state_ok": False, "goal_ok": False}}]
+    for arm in ("ft", "st"):
+        write_json(out / "results" / f"{arm}__x__rep0.json", dict(
+            arm=arm, target="x", rep=0, stop_reason="terminal",
+            final_program="getpid()", n_executions=1, executions=execs,
+            final_online={"executed": False},
+        ))
+    write_json(out / "seedgen" / "results.json", [dict(
+        arm="seedgen", target="x", rep=0, state="error", seed_syz="",
+        tokens=0, error="git fetch exit 128", final_program="",
+    )])
+    report = summarize_evidence(out)
+    assert report["arms"]["ft"]["outcomes"] == {"infra_fault": 1}
+    assert report["arms"]["st"]["outcomes"] == {"infra_fault": 1}
+    assert report["arms"]["seedgen"]["outcomes"] == {"infra_fault": 1}
+    assert report["ft_st"]["paired"] == 0
+    assert report["ft_st"]["neither"] == 0
+    assert len(report["infra_faults"]) == 3
+    # A model that ran and produced no seed is a method outcome, not infra.
+    write_json(out / "seedgen" / "results.json", [dict(
+        arm="seedgen", target="x", rep=0, state="giveup", seed_syz="",
+        tokens=100, error="", final_program="",
+    )])
+    report = summarize_evidence(out)
+    assert report["arms"]["seedgen"]["outcomes"] == {"no_output": 1}
+    assert report["arms"]["seedgen"]["confirmed_rate"] == 0
