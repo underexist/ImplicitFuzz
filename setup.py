@@ -12,10 +12,11 @@ setup(
     long_description_content_type="text/markdown",
     package_dir={"": "src"},
     packages=find_packages(where="src"),
-    python_requires=">=3.8",
+    python_requires=">=3.10",
     install_requires=[
-        "numpy>=1.24.0",
+        "pyyaml>=6.0",
     ],
+    entry_points={"console_scripts": ["ifz=implicitfuzz.cli:main"]},
     extras_require={
         "dev": [
             "pytest>=7.4.0",

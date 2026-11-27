@@ -1,0 +1,65 @@
+# Benchmark targets: kernel location + expected object state at that moment.
+# Copy to targets/targets.yaml. Line numbers depend on YOUR kernel commit: fill them in and run
+#   ifz check-env -c configs/experiment.yaml          (validates file/line/function and probe syntax,
+#                                                       and attaches every probe on vm0)
+#   ifz probe-test -c ... --target <id> --program p.syz (shows the record/oracle for a hand-written seed)
+#
+# How to pick targets (aim for 15-25):
+#   * a line that is NOT covered by your current syzbot/corpus coverage (otherwise it is too easy);
+#   * the goal is a STATE at a probe point, not only reachability: choose a function whose behaviour
+#     depends on object fields set by EARLIER calls (implicit dependencies between kernel objects), e.g.
+#     socket state + attached ULP, file mode + mount flags, map type + flags, device state + config;
+#   * the probe must be attachable: a non-inlined function (check `grep -w <fn> /proc/kallsyms` in the
+#     VM) and BTF available (CONFIG_DEBUG_INFO_BTF=y) for struct casts;
+#   * mix subsystems and difficulty; keep ~1/3 of targets where reaching the line is easy but reaching the
+#     state is not (this is where PC-only success and state success diverge).
+#
+# probe.record values are bpftrace expressions (kprobe: arg0..argN with casts; or fentry/kfunc with args).
+# probe.predicate is a Python expression over the recorded names (and/or/not, comparisons, in, &,|,
+# bit(x,n), has(x,mask)). mode: any|all|first|last over the probe hits during one execution.
+# filter defaults to: comm == "syz-executor"
+
+targets:
+  - id: tcp_disconnect_listen          # EXAMPLE - verify the line on your kernel
+    subsystem: net/ipv4
+    file: net/ipv4/tcp.c
+    line: 0                            # FILL: line of `inet_csk_listen_stop(sk);` inside tcp_disconnect()
+    function: tcp_disconnect
+    goal: >
+      When tcp_disconnect() is called, the socket is a listening TCP socket
+      (sk->sk_state == TCP_LISTEN, 10) that still has a non-empty accept queue
+      (at least one established child waiting to be accepted).
+    probe:
+      attach: "kprobe:tcp_disconnect"
+      record:
+        state: "((struct sock *)arg0)->__sk_common.skc_state"
+        qlen: "((struct inet_connection_sock *)arg0)->icsk_accept_queue.qlen.counter"
+      predicate: "state == 10 and qlen > 0"
+      mode: any
+    path_functions: [inet_shutdown, tcp_close, inet_csk_listen_stop]
+
+  - id: tls_sw_rx_established          # EXAMPLE - verify the line on your kernel
+    subsystem: net/tls
+    file: net/tls/tls_sw.c
+    line: 0                            # FILL: a line in tls_set_sw_offload() on the RX (tx == 0) path
+    function: tls_set_sw_offload
+    goal: >
+      When tls_set_sw_offload() configures the RX direction, the socket is an
+      ESTABLISHED TCP socket (sk_state == 1) with the "tls" ULP attached.
+    probe:
+      attach: "kprobe:tls_set_sw_offload"
+      record:
+        state: "((struct sock *)arg0)->__sk_common.skc_state"
+        tx: "arg1"                     # 6.x signature: tls_set_sw_offload(sk, tx, crypto_info); older kernels differ
+      predicate: "state == 1 and tx == 0"
+      mode: any
+    path_functions: [tls_setsockopt, do_tls_setsockopt_conf]
+
+  # - id: <unique id>
+  #   file: <path relative to kernel src>
+  #   line: <int>
+  #   function: <enclosing function>
+  #   goal: <one or two sentences, the expected state; given to every agent>
+  #   probe: {attach: "...", record: {name: expr}, predicate: "...", mode: any}
+  #   observe: []          # optional extra probes, only shown to the verifier
+  #   path_functions: []   # optional, reported in coverage summaries

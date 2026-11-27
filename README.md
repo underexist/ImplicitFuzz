@@ -8,6 +8,23 @@ A research implementation for fuzzing testing that identifies and exploits impli
 
 ImplicitFuzz is a research project focused on intelligent fuzzing techniques that leverage implicit dependencies between kernel objects. Traditional fuzzing approaches may miss critical bugs that only manifest when specific object dependency relationships are present. This tool aims to identify and test these hidden dependency chains.
 
+## Multi-agent handoff experiment (CSCWD 2027)
+
+`ifz` runs a three-agent pipeline (Constraint Extractor -> Seed Generator <-> Verifier) on syzkaller
+programs in QEMU VMs and compares **free-text** vs **structured** handoffs under identical budgets, with
+upstream syzkaller SeedGen (`syz-aflow -workflow seed-gen-file-line`) as an external baseline.
+Validity is judged by an arm-independent oracle: KCOV target-line coverage + a bpftrace state probe.
+
+```
+ifz dry-run                       # offline smoke test
+ifz check-env -c configs/experiment.yaml
+ifz run -c configs/experiment.yaml --hours 24
+ifz seedgen prepare|run|collect -c configs/experiment.yaml
+ifz reverify -c configs/experiment.yaml
+ifz analyze -c configs/experiment.yaml --audit
+```
+Runbook (Chinese): [docs/EXPERIMENT.md](docs/EXPERIMENT.md).
+
 ## Features
 
 - Automatic detection of implicit kernel object dependencies

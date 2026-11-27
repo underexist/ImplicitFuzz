@@ -1,0 +1,19 @@
+{
+  "Syzkaller": "/path/to/syzkaller",
+  "KernelRepo": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+  "KernelCommit": "<same commit as kernel.src>",
+  "KernelConfig": "@/path/to/linux/.config",
+  "Image": "/path/to/bullseye.img",
+  "Type": "qemu",
+  "VM": {
+    "count": 1,
+    "cpu": 2,
+    "mem": 4096,
+    "kernel": "/path/to/linux/arch/x86/boot/bzImage",
+    "cmdline": "nokaslr",
+    "qemu_args": "-machine q35 -enable-kvm -smp 2,sockets=2,cores=1"
+  },
+  "TargetOS": "linux",
+  "TargetArch": "amd64",
+  "Snapshot": false
+}

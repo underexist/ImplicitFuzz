@@ -1,0 +1,78 @@
+# Copy to configs/experiment.yaml and fill in the paths.  Run `ifz check-env -c configs/experiment.yaml`.
+#
+# Resource plan for 6 VMs / 24 h:
+#   ft (free-text handoff)   : VMs 0,1     <- this framework
+#   st (structured handoff)  : VMs 2,3     <- this framework
+#   seedgen (upstream)       : 2 VMs booted by syz-aflow itself (-parallel 2, VM.count = 1 in base_input)
+# 20 targets x 3 reps = 60 tasks per arm on 2 VMs in 24 h  ->  ~45 min per task.
+
+experiment:
+  name: cscwd27
+  out_dir: runs/cscwd27
+  targets: targets/targets.yaml
+  arms: [ft, st]
+  reps: 3
+  expose_goal_probe_to_verifier: true
+  reverify_runs: 3
+  extraction_parallel: 6
+
+llm:
+  # Same model as syz-aflow (Gemini) via Google's OpenAI-compatible endpoint.
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  api_key_env: GEMINI_API_KEY
+  model: gemini-2.5-pro
+  temperature: null          # provider default (same as syz-aflow)
+  max_output_tokens: 8192
+  concurrency: 8
+  judge_model: ""            # "" = same model; a different (stronger) model reduces self-preference bias
+
+budget:                      # identical for every arm; seedgen gets tokens_per_task via -token-limit
+  tokens_per_task: 1000000
+  executions_per_task: 60
+  parse_errors_per_task: 80
+  wall_seconds_per_task: 2700
+  handoff_max_tokens: 6000
+  extractor_max_iterations: 60
+  generator_max_iterations: 150
+  tool_output_max_chars: 12000
+  context_soft_limit_tokens: 250000
+
+kernel:
+  src: /path/to/linux            # same commit as KernelCommit in seedgen base_input
+  vmlinux: /path/to/linux/vmlinux
+  config: /path/to/linux/.config
+  addr2line: addr2line           # or llvm-addr2line (faster on big vmlinux)
+
+syzkaller:
+  dir: /path/to/syzkaller
+
+vm:
+  instances:
+    - {name: vm0, host: localhost, port: 10021, user: root, key: /path/to/bullseye.id_rsa}
+    - {name: vm1, host: localhost, port: 10022, user: root, key: /path/to/bullseye.id_rsa}
+    - {name: vm2, host: localhost, port: 10023, user: root, key: /path/to/bullseye.id_rsa}
+    - {name: vm3, host: localhost, port: 10024, user: root, key: /path/to/bullseye.id_rsa}
+  arm_vms:
+    ft: [0, 1]
+    st: [2, 3]
+  remote_dir: /root/ifz
+  execprog: /root/syz-execprog
+  executor: /root/syz-executor
+  bpftrace: /usr/bin/bpftrace
+  bpftrace_args: ["-B", "line"]
+  execprog_args: ["-sandbox=none", "-procs=1", "-repeat=1", "-threaded=false", "-dedupcover", "-vv=1"]
+  exec_timeout: 90
+  probe_attach_timeout: 30
+  restart_cmd: "bash scripts/vm.sh restart {index}"
+  restart_between_tasks: true
+  boot_wait: 180
+
+seedgen:
+  syz_aflow: /path/to/syzkaller/syz-aflow
+  syz_env: ""                    # e.g. /path/to/syzkaller/tools/syz-env if you run it inside syz-env
+  base_input: configs/seedgen_base.json
+  shared_workdir: /path/to/your/existing/syz-aflow/workdir   # already has the kernel build cached
+  parallel: 2
+  token_limit: 0                 # 0 = budget.tokens_per_task
+  model: ""                      # "" = llm.model
+  extra_args: []

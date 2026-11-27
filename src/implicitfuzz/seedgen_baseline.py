@@ -1,0 +1,147 @@
+"""Upstream syzkaller SeedGen (`syz-aflow -workflow seed-gen-file-line`) as the external baseline.
+
+Important: aflow caches LLM replies by request hash inside <workdir>/cache/llm.
+Repetitions sharing one workdir would replay identical trajectories, so every
+repetition gets its own workdir whose cache/ symlinks all non-LLM entry types
+(kernel checkout/build, etc.) to an existing shared workdir.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+from .targets import load_targets
+from .util import ensure_dir, iso, read_json, write_json
+
+WORKFLOW = "seed-gen-file-line"
+
+
+def seedgen_dir(cfg) -> Path:
+    return cfg.out / "seedgen"
+
+
+def prepare(cfg) -> None:
+    sg = cfg.seedgen
+    if not sg.base_input or not Path(sg.base_input).exists():
+        raise SystemExit("seedgen.base_input must point to a JSON with KernelRepo/KernelCommit/KernelConfig/"
+                         "Image/Type/VM/Syzkaller/TargetOS/TargetArch (the inputs you already use for syz-aflow)")
+    base = json.loads(Path(sg.base_input).read_text())
+    base_dir = Path(sg.base_input).resolve().parent
+    for k, v in list(base.items()):  # resolve @relative paths against the base file location
+        if isinstance(v, str) and v.startswith("@") and not v.startswith("@@"):
+            p = Path(v[1:])
+            if not p.is_absolute():
+                base[k] = "@" + str((base_dir / p).resolve())
+    targets = load_targets(cfg.experiment.targets)
+    root = ensure_dir(seedgen_dir(cfg))
+    shared_cache = Path(sg.shared_workdir) / "cache" if sg.shared_workdir else None
+    for rep in range(cfg.experiment.reps):
+        tdir = ensure_dir(root / f"rep{rep}" / "tasks")
+        wd = ensure_dir(root / f"rep{rep}" / "workdir")
+        for t in targets:
+            task = dict(base)
+            task.update({"FilePath": t.file, "LineNumber": t.line, "AgentName": f"ifz-{t.id}-rep{rep}"})
+            write_json(tdir / f"{t.id}.json", task)
+        cache = ensure_dir(wd / "cache")
+        if shared_cache and shared_cache.exists():
+            for entry in shared_cache.iterdir():
+                if entry.name in ("llm", "tmp") or not entry.is_dir():
+                    continue
+                link = cache / entry.name
+                if not link.exists():
+                    os.symlink(entry.resolve(), link)
+        elif rep > 0:
+            print(f"WARNING: no seedgen.shared_workdir; rep{rep} will rebuild the kernel in its own workdir")
+    print(f"prepared {len(targets)} targets x {cfg.experiment.reps} reps under {root}")
+
+
+def _cmd(cfg, rep: int) -> list[str]:
+    sg = cfg.seedgen
+    root = seedgen_dir(cfg) / f"rep{rep}"
+    cmd = [sg.syz_aflow, "-workflow", WORKFLOW, "-input", str(root / "tasks"), "-workdir", str(root / "workdir"),
+           "-parallel", str(sg.parallel), "-token-limit", str(sg.token_limit or cfg.budget.tokens_per_task),
+           "-model", sg.model or cfg.llm.model, *sg.extra_args]
+    if sg.syz_env:
+        cmd = [sg.syz_env] + cmd
+    return cmd
+
+
+def run(cfg, hours: float | None = None, reps: list[int] | None = None) -> None:
+    deadline = time.time() + hours * 3600 if hours else None
+    root = seedgen_dir(cfg)
+    for rep in (reps if reps is not None else range(cfg.experiment.reps)):
+        if deadline and time.time() >= deadline:
+            print("[seedgen] deadline reached, not starting further reps")
+            break
+        cmd = _cmd(cfg, rep)
+        log = root / f"rep{rep}" / "syz-aflow.log"
+        print(f"[{iso()}] seedgen rep{rep}: {' '.join(shlex.quote(c) for c in cmd)}\n  log: {log}")
+        with open(log, "a") as lf:
+            p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                while p.poll() is None:
+                    if deadline and time.time() >= deadline:
+                        print("[seedgen] deadline: sending SIGINT (aborted tasks resume on restart)")
+                        os.killpg(p.pid, signal.SIGINT)
+                        p.wait(timeout=600)
+                        break
+                    time.sleep(10)
+            except KeyboardInterrupt:
+                os.killpg(p.pid, signal.SIGINT)
+                p.wait(timeout=600)
+                raise
+        print(f"[{iso()}] seedgen rep{rep} exited rc={p.returncode}")
+
+
+def _trajectory_spans(html_path: Path) -> list[dict]:
+    """Recover span JSON embedded in the trajectory HTML (`const rawData = [...]`)."""
+    if not html_path.exists():
+        return []
+    text = html_path.read_text(errors="replace")
+    i = text.find("const rawData = ")
+    if i < 0:
+        return []
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[i + len("const rawData = "):])
+        return obj if isinstance(obj, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def collect(cfg) -> list[dict]:
+    targets = {t.id for t in load_targets(cfg.experiment.targets)}
+    root = seedgen_dir(cfg)
+    results = []
+    for rep in range(cfg.experiment.reps):
+        traj = root / f"rep{rep}" / "workdir" / "trajectories"
+        for state in ("success", "giveup", "error"):
+            for p in sorted((traj / state).glob("*.json")) if (traj / state).exists() else []:
+                r = read_json(p)
+                tid = r.get("id") or p.stem
+                if tid not in targets:
+                    continue
+                o = r.get("outputs") or {}
+                spans = _trajectory_spans(p.with_suffix(".html"))
+                tokens = sum((s.get("InputTokens") or 0) + (s.get("OutputTokens") or 0)
+                             + (s.get("OutputThoughtsTokens") or 0) for s in spans if s.get("Type") == "llm")
+                analyzer = [s.get("Reply") or s.get("Results") or "" for s in spans
+                            if s.get("Name") == "reachability-analyzer" and s.get("Type") in ("agent", "tool")]
+                results.append({
+                    "task": f"seedgen__{tid}__rep{rep}", "arm": "seedgen", "target": tid, "rep": rep,
+                    "state": r.get("state", state), "seed_syz": o.get("SeedSyz", ""),
+                    "pc_success": bool(o.get("Success")), "give_up": bool(o.get("GiveUp")),
+                    "reason": o.get("Reason", ""), "error": r.get("error", ""),
+                    "duration_s": (r.get("duration_ms") or 0) / 1000, "tokens": tokens,
+                    "analyzer_handoffs": [a for a in analyzer if a],
+                    "n_code_fixer_calls": sum(1 for s in spans if s.get("Name") == "code-fixer"
+                                              and s.get("Type") == "tool"),
+                })
+    write_json(root / "results.json", results)
+    print(f"collected {len(results)} seedgen results -> {root / 'results.json'}")
+    return results
