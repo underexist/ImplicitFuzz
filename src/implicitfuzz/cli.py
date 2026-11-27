@@ -179,6 +179,12 @@ def cmd_analyze(args) -> int:
     from .llm import make_judge_client
     from .util import write_json
     cfg = _cfg(args)
+    if args.evidence_only or args.evidence_reviews:
+        from .analysis.evidence import summarize_evidence
+        report = summarize_evidence(cfg.out, args.evidence_reviews)
+        print(json.dumps({"arms": report["arms"], "repair": report["repair"]}, indent=2))
+        print(cfg.out / "analysis" / "evidence_summary.json")
+        return 0
     if not args.skip_judge:
         run_omission_analysis(cfg, make_judge_client(cfg))
     s = summarize(cfg)
@@ -291,6 +297,8 @@ def main(argv=None) -> int:
     p.add_argument("--hours", type=float, default=None)
     p.add_argument("--reps", default="")
     p = add("analyze", cmd_analyze, "omission judges + statistics + report")
+    p.add_argument("--evidence-only", action="store_true", help="offline reviewed evidence tables")
+    p.add_argument("--evidence-reviews", type=Path, help="apply reviewed JSON to archived evidence")
     p.add_argument("--skip-judge", action="store_true")
     p.add_argument("--audit", action="store_true", help="export a CSV sample for human audit")
     p.add_argument("--audit-score", default="", help="filled audit CSV -> judge/human agreement (kappa)")

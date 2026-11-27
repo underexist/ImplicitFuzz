@@ -24,6 +24,8 @@ def _num(x, nd=0) -> str:
 
 def write_report(cfg, s: dict) -> Path:
     L = [f"# Results: {cfg.experiment.name}", "",
+         "This report uses the legacy execution-wide oracle. For reviewed call/object/time evidence, "
+         "use the separate offline evidence report (ifz analyze --evidence-only).", "",
          f"model `{cfg.llm.model}`, budget/task: {cfg.budget.tokens_per_task:,} tokens, "
          f"{cfg.budget.executions_per_task} executions, {cfg.budget.wall_seconds_per_task}s; "
          f"{cfg.experiment.reps} reps; valid seed = goal satisfied in a majority of "
