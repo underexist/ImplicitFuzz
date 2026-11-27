@@ -18,15 +18,56 @@ fi
 cd "$WT"
 apply_patch() {
   local p=$1
+  local name
+  name=$(basename "$p")
   if git apply --check "$p" 2>/dev/null; then
     git apply "$p"
+    echo "applied $name" >&2
+  elif git apply --reverse --check "$p" 2>/dev/null; then
+    echo "patch $name already applied" >&2
   else
-    echo "patch $(basename "$p") already applied or does not apply; continuing" >&2
+    echo "error: patch $name is incompatible with the current source (not applied, not already present)" >&2
+    return 1
   fi
 }
 apply_patch "$PATCH"
 apply_patch "$FETCH_PATCH"
+
+verify_fetch_requested_ref() {
+  # The fetch patch must be in the tree; a successful go build is not enough.
+  if ! grep -q "Fetch the requested commit, tag, or branch" pkg/vcs/git.go; then
+    echo "error: pkg/vcs/git.go does not contain the requested-ref fetchRemote change" >&2
+    return 1
+  fi
+  # Exercise the patched command shape: fetch a named tag, not every remote tag.
+  local tmp src dst
+  tmp=$(mktemp -d)
+  src=$tmp/src
+  dst=$tmp/dst
+  git init -q "$src"
+  git -C "$src" config user.email "build@example"
+  git -C "$src" config user.name "build"
+  git -C "$src" commit --allow-empty -qm "base"
+  git -C "$src" tag v6.1
+  git init -q "$dst"
+  git -C "$dst" remote add r "$src"
+  if ! git -C "$dst" fetch --force r v6.1; then
+    echo "error: git fetch --force <remote> v6.1 failed in the local smoke test" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  if [ ! -s "$dst/.git/FETCH_HEAD" ]; then
+    echo "error: FETCH_HEAD empty after fetching the requested tag" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  rm -rf "$tmp"
+  echo "fetch-refspec verified: requested tag fetch populated FETCH_HEAD" >&2
+}
+verify_fetch_requested_ref
+
 go test ./pkg/aflow/backend/openai/
 go build -o syz-aflow ./tools/syz-aflow
 ./syz-aflow 2>&1 | head -3 || true
 echo "built: $WT/syz-aflow"
+echo "note: 'built' means the binary compiled; fetch-refspec verification is the line above."

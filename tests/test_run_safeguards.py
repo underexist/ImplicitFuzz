@@ -258,3 +258,28 @@ def test_seedgen_collect_merges_instead_of_overwrite(tmp_path):
     assert set(recs) == {"t1", "t2"}
     assert recs["t1"]["seed_syz"] == "a()"
     assert recs["t2"]["seed_syz"] == "c()"
+
+
+def test_seedgen_partial_collect_does_not_hide_missing_this_round(tmp_path):
+    """An old results.json row must not satisfy completeness for this collect --targets."""
+    targets = _targets_yaml(tmp_path / "targets.yaml")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({
+        "Syzkaller": "/syz", "KernelRepo": "https://example", "KernelCommit": "abc",
+        "KernelConfig": "@/cfg", "Image": "/img", "Type": "qemu",
+        "VM": {}, "TargetOS": "linux", "TargetArch": "amd64",
+    }))
+    out = tmp_path / "run"
+    cfg = _llm_cfg("deepseek-flash", out, targets, reps=1, base_input=str(base))
+    prepare(cfg, only_targets=["t1", "t2"], only_reps=[0])
+    write_json(out / "seedgen" / "results.json", [
+        {"arm": "seedgen", "target": "t1", "rep": 0, "seed_syz": "a()", "state": "success"},
+        {"arm": "seedgen", "target": "t2", "rep": 0, "seed_syz": "old()", "state": "success"},
+    ])
+    this_round = collect(cfg, only_targets=["t2"], only_reps=[0])
+    assert this_round == []
+    errs = seedgen_completion_errors(this_round, ["t2"], [0])
+    assert any("t2" in e for e in errs)
+    saved = {r["target"]: r for r in json.loads((out / "seedgen" / "results.json").read_text())}
+    assert saved["t1"]["seed_syz"] == "a()"
+    assert "t2" not in saved

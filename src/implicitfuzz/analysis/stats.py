@@ -12,6 +12,7 @@ import random
 from collections import defaultdict
 from pathlib import Path
 
+from ..run_compat import method_counts, record_evaluable, reverify_runs_evaluable
 from ..util import read_json, write_json
 
 CATS = ["config", "entry", "resource", "object_state", "value", "ordering", "permission", "environment",
@@ -87,20 +88,29 @@ def load_outcomes(out: Path) -> dict[tuple[str, str, int], dict]:
             "verifier_false_neg": sum(1 for e in r["executions"]
                                       if e["verifier_goal_satisfied"] is False and e["oracle"]["goal_ok"]),
             "kernel_warnings": sorted({w for e in r["executions"] for w in e["kernel_warnings"]}),
+            "generation_evaluable": record_evaluable(r),
         }
     sgp = out / "seedgen" / "results.json"
     if sgp.exists():
         for r in read_json(sgp):
             rows[("seedgen", r["target"], r["rep"])] = {
-                "arm": "seedgen", "target": r["target"], "rep": r["rep"], "seedgen_pc_success": r["pc_success"],
-                "give_up": r["give_up"], "tokens": r["tokens"], "wall": r["duration_s"], "error": r["error"]}
+                "arm": "seedgen", "target": r["target"], "rep": r["rep"], "seedgen_pc_success": r.get("pc_success"),
+                "give_up": r.get("give_up"), "tokens": r.get("tokens"), "wall": r.get("duration_s"),
+                "error": r.get("error"), "generation_evaluable": record_evaluable(r)}
     for p in (out / "reverify").glob("*.json"):
         rv = read_json(p)
         key = (rv["arm"], rv["target"], rv["rep"])
         if key in rows:
-            rows[key].update({"valid_seed": rv["goal_ok_majority"], "pc_valid": rv["pc_hit_majority"],
-                              "valid_any": rv["goal_ok_any"], "reverified": True,
-                              "reverify_runs": len(rv["runs"])})
+            runs = rv.get("runs") or []
+            rev_ok = reverify_runs_evaluable(runs)
+            rows[key].update({
+                "reverified": True,
+                "reverify_evaluable": rev_ok,
+                "reverify_runs": len(runs),
+                "valid_seed": rv.get("goal_ok_majority") if rev_ok else None,
+                "pc_valid": rv.get("pc_hit_majority") if rev_ok else None,
+                "valid_any": rv.get("goal_ok_any") if rev_ok else None,
+            })
     return rows
 
 
@@ -113,16 +123,17 @@ def summarize(cfg) -> dict:
     summary: dict = {"arms": {}, "tests": {}, "omission": {}, "n_rows": len(rows)}
     for arm in arms:
         rs = [r for k, r in rows.items() if k[0] == arm]
+        ev = [r for r in rs if r.get("generation_evaluable") is not False and r.get("reverify_evaluable")]
         by_t: dict[str, list[float]] = defaultdict(list)
-        for r in rs:
-            if r.get("reverified"):
-                by_t[r["target"]].append(1.0 if r["valid_seed"] else 0.0)
+        for r in ev:
+            by_t[r["target"]].append(1.0 if r.get("valid_seed") else 0.0)
+        counts = method_counts(len(rs), len(ev), sum(1 for r in ev if r.get("valid_seed")))
         rv = [r for r in rs if r.get("reverified")]
         summary["arms"][arm] = {
             "tasks": len(rs), "reverified": len(rv),
-            "valid_seed_rate": mean(r["valid_seed"] for r in rv),
-            "valid_seed_ci95": cluster_bootstrap_ci(by_t),
-            "pc_valid_rate": mean(r["pc_valid"] for r in rv),
+            **counts,
+            "valid_seed_ci95": cluster_bootstrap_ci(by_t) if len(by_t) >= 1 else None,
+            "pc_valid_rate": mean(r["pc_valid"] for r in ev) if ev else None,
             "targets_solved_any_rep": sum(1 for t, v in by_t.items() if any(v)),
             "targets_total": len({r["target"] for r in rs}),
             "online_any_goal_rate": mean(r["online_any_goal"] for r in rs if "online_any_goal" in r),
@@ -143,9 +154,11 @@ def summarize(cfg) -> dict:
             if arm != a1 or (a2, t, rep) not in rows:
                 continue
             r2 = rows[(a2, t, rep)]
-            if not (r.get("reverified") and r2.get("reverified")):
+            if not (r.get("reverify_evaluable") and r2.get("reverify_evaluable")):
                 continue
-            x, y = bool(r[key]), bool(r2[key])
+            if r.get("generation_evaluable") is False or r2.get("generation_evaluable") is False:
+                continue
+            x, y = bool(r.get(key)), bool(r2.get(key))
             both += x and y
             neither += (not x) and (not y)
             b += x and not y
@@ -323,8 +336,9 @@ def repair_summary(out: Path, rows) -> dict:
     pairs = []
     for it in plan:
         a, b = rows.get(("ftr", it["target"], it["rep"])), rows.get(("ftx", it["target"], it["rep"]))
-        if a and b and a.get("reverified") and b.get("reverified"):
-            pairs.append((bool(a["valid_seed"]), bool(b["valid_seed"]), it.get("st_valid", False),
+        if a and b and a.get("reverify_evaluable") and b.get("reverify_evaluable") \
+                and a.get("generation_evaluable") is not False and b.get("generation_evaluable") is not False:
+            pairs.append((bool(a.get("valid_seed")), bool(b.get("valid_seed")), it.get("st_valid", False),
                           len(it.get("restored_ids", []))))
     b = sum(1 for x, y, _, _ in pairs if x and not y)
     c = sum(1 for x, y, _, _ in pairs if y and not x)
@@ -353,7 +367,7 @@ def write_tables(out: Path, rows, summary) -> None:
         for t in targets:
             vals, pcs = [], []
             for a in arms:
-                rs = [r for k, r in rows.items() if k[0] == a and k[1] == t and r.get("reverified")]
+                rs = [r for k, r in rows.items() if k[0] == a and k[1] == t and r.get("reverify_evaluable")]
                 vals.append(f"{sum(bool(r['valid_seed']) for r in rs)}/{len(rs)}")
                 pcs.append(f"{sum(bool(r['pc_valid']) for r in rs)}/{len(rs)}")
             w.writerow([t] + vals + pcs)

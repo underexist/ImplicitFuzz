@@ -9,7 +9,7 @@ from pathlib import Path
 from .review_protocol import (ArchiveCitations, constraint_kind, intervention_kind, paired_table,
                               repair_material, target_tables)
 from .stats import mcnemar_exact
-from ..run_compat import record_evaluable
+from ..run_compat import method_counts, record_evaluable, reverify_runs_evaluable
 from ..util import read_json, read_jsonl, write_json
 
 
@@ -142,7 +142,9 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
             run_index.append(dict(arm=key[0], target=key[1], rep=key[2], index=index,
                                   run_hash=fingerprint(run), label=label))
         r = results.get(key)
-        if r is not None and not record_evaluable(r):
+        generation_evaluable = bool(r is not None and record_evaluable(r))
+        reverify_evaluable = reverify_runs_evaluable(runs)
+        if r is not None and not generation_evaluable:
             status = "infra_fault"
         elif r is not None and r.get("stop_reason") == "budget:wall" and not r.get("final_program"):
             status = "timeout"
@@ -150,6 +152,10 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
             status = "no_output"
         elif not runs:
             status = "incomplete"
+        elif not reverify_evaluable:
+            # Generation was evaluable, but every reverify run lacked execution
+            # evidence (for example all vm_error). Not a method "neither".
+            status = "reverify_unevaluable"
         elif len(runs) != 3:
             status = "unknown"
         elif labels.count("hit") >= 2:
@@ -179,12 +185,19 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
     by_arm = defaultdict(Counter)
     for (arm, _, _), status in outcomes.items():
         by_arm[arm][status] += 1
-    def _method_n(c):
-        return sum(v for k, v in c.items() if k != "infra_fault")
+    NON_EVALUABLE = {"infra_fault", "reverify_unevaluable"}
 
-    arms = {arm: dict(observed_started=sum(c.values()), outcomes=dict(c),
-                      confirmed_rate=(c["valid"] / _method_n(c)) if _method_n(c) else None)
-            for arm, c in by_arm.items()}
+    def _arm_entry(c):
+        planned = sum(c.values())
+        evaluable = sum(v for k, v in c.items() if k not in NON_EVALUABLE)
+        success = c["valid"]
+        return dict(
+            observed_started=planned,
+            outcomes=dict(c),
+            **method_counts(planned, evaluable, success),
+        )
+
+    arms = {arm: _arm_entry(c) for arm, c in by_arm.items()}
     audited = reviews.get("constraints", [])
     provenance_counts, by_kind = provenance(out, audited)
     repair = repair_counts(out, audited, outcomes)
@@ -193,11 +206,15 @@ def summarize_evidence(out: Path, review_path: Path | None = None, strata_path: 
         ex = read_json(p)
         inputs.append(dict(target=ex["target"], rep=ex["rep"],
                            input_hash=fingerprint({k: ex.get(k) for k in ("transcript", "ft", "st")})))
-    method_outcomes = {k: s for k, s in outcomes.items() if s != "infra_fault"}
+    method_outcomes = {k: s for k, s in outcomes.items()
+                       if s not in ("infra_fault", "reverify_unevaluable")}
     infra_faults = [dict(arm=a, target=t, rep=n) for (a, t, n), s in outcomes.items() if s == "infra_fault"]
+    reverify_unevaluable = [dict(arm=a, target=t, rep=n)
+                            for (a, t, n), s in outcomes.items() if s == "reverify_unevaluable"]
     report = dict(arms=arms, repair=repair, ft_st=paired_table(method_outcomes),
                   ft_st_by_target_stratum=target_tables(method_outcomes, register),
                   infra_faults=infra_faults,
+                  reverify_unevaluable=reverify_unevaluable,
                   target_register_hash=fingerprint(register) if strata_path else None,
                   review_hash=fingerprint(reviews) if review_path else None,
                   pc_reached_replays_by_state=dict(pc_state),
@@ -231,7 +248,7 @@ def repair_counts(out, audited, outcomes):
     material = repair_material(audited)
     secondary = defaultdict(Counter)
     excluded = Counter()
-    cells = dict.fromkeys(("both", "repair_only", "rerun_only", "neither", "incomplete"), 0)
+    cells = dict.fromkeys(("both", "repair_only", "rerun_only", "neither", "incomplete", "reverify_unevaluable"), 0)
     for t, n in pairs:
         if outcomes.get(("ft", t, n)) != "invalid":
             excluded["original_ft_not_confirmed_invalid"] += 1
@@ -247,6 +264,8 @@ def repair_counts(out, audited, outcomes):
         a, b = (outcomes.get((arm, t, n), "incomplete") for arm in ("ftr", "ftx"))
         if "incomplete" in (a, b):
             cell = "incomplete"
+        elif "reverify_unevaluable" in (a, b) or "infra_fault" in (a, b):
+            cell = "reverify_unevaluable"
         else:
             cell = {(True, True): "both", (True, False): "repair_only",
                     (False, True): "rerun_only", (False, False): "neither"}[a == "valid", b == "valid"]
@@ -254,7 +273,7 @@ def repair_counts(out, audited, outcomes):
             cells[cell] += 1
         else:
             secondary[kind][cell] += 1
-    completed = sum(cells.values()) - cells["incomplete"]
+    completed = sum(cells.values()) - cells["incomplete"] - cells["reverify_unevaluable"]
     gain = (cells["repair_only"] - cells["rerun_only"]) / completed if completed else None
     return dict(cells, plan_source=plan_source, net_gain=gain, completed=completed, observed_pairs=len(pairs), excluded=dict(excluded),
                 secondary_by_kind=dict(secondary),

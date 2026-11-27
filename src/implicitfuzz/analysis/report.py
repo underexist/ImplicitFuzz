@@ -31,13 +31,15 @@ def write_report(cfg, s: dict) -> Path:
          f"{cfg.experiment.reps} reps; valid seed = goal satisfied in a majority of "
          f"{cfg.experiment.reverify_runs} re-verification runs.", "",
          "## Table 1: Seed validity", "",
-         "| Arm | Tasks | Valid seed | 95% CI (target-cluster bootstrap) | PC reached (reverify) | "
-         "Targets solved (any rep) | Give-up | Median tokens | Median wall (s) |",
-         "|---|---|---|---|---|---|---|---|---|"]
+         "| Arm | Planned | Evaluable | Success | Valid seed | 95% CI (target-cluster bootstrap) | "
+         "PC reached (reverify) | Targets solved (any rep) | Give-up | Median tokens | Median wall (s) |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
     for arm, a in s["arms"].items():
-        lo, hi = a["valid_seed_ci95"]
-        L.append(f"| {NAMES.get(arm, arm)} | {a['tasks']} | {_pct(a['valid_seed_rate'])} | "
-                 f"[{_pct(lo)}, {_pct(hi)}] | {_pct(a['pc_valid_rate'])} | "
+        ci = a.get("valid_seed_ci95")
+        ci_s = "—" if not ci else f"[{_pct(ci[0])}, {_pct(ci[1])}]"
+        L.append(f"| {NAMES.get(arm, arm)} | {a.get('planned', a['tasks'])} | {a.get('evaluable', '—')} | "
+                 f"{a.get('success', '—')} | {_pct(a['valid_seed_rate'])} | "
+                 f"{ci_s} | {_pct(a['pc_valid_rate'])} | "
                  f"{a['targets_solved_any_rep']}/{a['targets_total']} | {_pct(a['give_up_rate'])} | "
                  f"{_num(a['tokens_median'])} | {_num(a['wall_median_s'])} |")
     L += ["", "Paired tests on (target, rep), exact McNemar:", ""]

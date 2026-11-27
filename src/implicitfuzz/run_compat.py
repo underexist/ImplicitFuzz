@@ -144,3 +144,38 @@ def record_evaluable(rec: dict) -> bool:
     if execs or rec.get("n_executions"):
         return False
     return True
+
+
+def run_has_execution_evidence(run: dict) -> bool:
+    """True when a reverify (or online) run produced evidence that the program executed."""
+    if not run:
+        return False
+    if run.get("executed"):
+        return True
+    if run.get("vm_error"):
+        return False
+    if run.get("calls"):
+        return True
+    return False
+
+
+def reverify_runs_evaluable(runs) -> bool:
+    """True if at least one reverify run has execution evidence."""
+    return any(run_has_execution_evidence(r) for r in (runs or []))
+
+
+def method_counts(planned: int, evaluable: int, success: int) -> dict:
+    """Shared planned / evaluable / success fields for both report paths.
+
+    The success rate is defined only over evaluable tasks. An empty evaluable
+    set yields None, not 0.0, so an unevaluated failure is not reported as
+    0% method success.
+    """
+    rate = (success / evaluable) if evaluable else None
+    return {
+        "planned": planned,
+        "evaluable": evaluable,
+        "success": success,
+        "confirmed_rate": rate,
+        "valid_seed_rate": rate,
+    }

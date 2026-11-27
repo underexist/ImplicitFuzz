@@ -181,3 +181,79 @@ def test_infra_fault_excluded_from_method_comparison(tmp_path):
     report = summarize_evidence(out)
     assert report["arms"]["seedgen"]["outcomes"] == {"no_output": 1}
     assert report["arms"]["seedgen"]["confirmed_rate"] == 0
+
+
+def test_unevaluable_seedgen_rates_are_null_on_both_paths(tmp_path):
+    """A pre-model SeedGen failure plus a zero-replay record is unevaluable, not 0% success."""
+    from types import SimpleNamespace
+    from implicitfuzz.analysis.evidence import summarize_evidence
+    from implicitfuzz.analysis.stats import summarize
+    from implicitfuzz.util import write_json
+
+    out = Path(tmp_path)
+    write_json(out / "seedgen" / "results.json", [dict(
+        arm="seedgen", target="x", rep=0, state="error", seed_syz="",
+        tokens=0, error="git fetch exit 128", final_program="", evaluable=False,
+        pc_success=False, give_up=False, duration_s=1,
+    )])
+    write_json(out / "reverify" / "seedgen__x__rep0.json", dict(
+        arm="seedgen", target="x", rep=0, runs=[],
+        goal_ok_majority=False, pc_hit_majority=False, goal_ok_any=False,
+    ))
+    evidence = summarize_evidence(out)
+    assert evidence["arms"]["seedgen"]["outcomes"] == {"infra_fault": 1}
+    assert evidence["arms"]["seedgen"]["planned"] == 1
+    assert evidence["arms"]["seedgen"]["evaluable"] == 0
+    assert evidence["arms"]["seedgen"]["success"] == 0
+    assert evidence["arms"]["seedgen"]["confirmed_rate"] is None
+    assert evidence["arms"]["seedgen"]["valid_seed_rate"] is None
+
+    default = summarize(SimpleNamespace(out=out))
+    arm = default["arms"]["seedgen"]
+    assert arm["planned"] == 1
+    assert arm["evaluable"] == 0
+    assert arm["success"] == 0
+    assert arm["confirmed_rate"] is None
+    assert arm["valid_seed_rate"] is None
+
+
+def test_reverify_all_vm_errors_are_unevaluable_not_neither(tmp_path):
+    """Generation ran, but every reverify VM faulted: not a method 'neither' pair."""
+    from types import SimpleNamespace
+    from implicitfuzz.analysis.evidence import summarize_evidence
+    from implicitfuzz.analysis.stats import summarize
+    from implicitfuzz.util import write_json
+
+    out = Path(tmp_path)
+    execs = [{"id": "p0", "verifier_goal_satisfied": False, "kernel_warnings": [],
+              "oracle": {"executed": True, "n_pcs": 3, "pc_hit": False, "goal_ok": False}}]
+    faulted = [{"executed": False, "vm_error": "qemu lost", "pc_hit": False, "goal_ok": False}] * 3
+    for arm in ("ft", "st"):
+        write_json(out / "results" / f"{arm}__x__rep0.json", dict(
+            arm=arm, target="x", rep=0, stop_reason="terminal",
+            final_program="getpid()", n_executions=1, n_parse_errors=0,
+            executions=execs, final_online={"executed": True, "goal_ok": False},
+            any_goal_ok=False, any_pc_hit=False, give_up=False,
+            budget={"tokens": 10, "elapsed": 1, "tokens_by_role": {}},
+            first_goal=None, evaluable=True,
+        ))
+        write_json(out / "reverify" / f"{arm}__x__rep0.json", dict(
+            arm=arm, target="x", rep=0, runs=faulted,
+            goal_ok_majority=False, pc_hit_majority=False, goal_ok_any=False,
+        ))
+    evidence = summarize_evidence(out)
+    assert evidence["arms"]["ft"]["outcomes"] == {"reverify_unevaluable": 1}
+    assert evidence["arms"]["st"]["outcomes"] == {"reverify_unevaluable": 1}
+    assert evidence["arms"]["ft"]["evaluable"] == 0
+    assert evidence["arms"]["ft"]["confirmed_rate"] is None
+    assert evidence["ft_st"]["paired"] == 0
+    assert evidence["ft_st"]["neither"] == 0
+    assert len(evidence["reverify_unevaluable"]) == 2
+
+    default = summarize(SimpleNamespace(out=out))
+    assert default["arms"]["ft"]["evaluable"] == 0
+    assert default["arms"]["ft"]["valid_seed_rate"] is None
+    assert default["arms"]["st"]["valid_seed_rate"] is None
+    pair = default["tests"]["st_vs_ft"]["valid_seed"]
+    assert pair["n"] == 0
+    assert pair["neither"] == 0

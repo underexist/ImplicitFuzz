@@ -220,15 +220,22 @@ def collect(cfg, only_targets=None, only_reps=None) -> list[dict]:
                 if not rec["evaluable"]:
                     rec["infra_fault"] = rec.get("error") or "failure before any model call"
                 results.append(rec)
+    this_round = results
+    errors = seedgen_completion_errors(this_round, selected, reps)
     dest = root / "results.json"
+    selected_keys = {(t.id, rep) for t in selected for rep in reps}
     if dest.exists() and (only_targets is not None or only_reps is not None):
         prev = read_json(dest)
         if not isinstance(prev, list):
             prev = []
-        replace = {(row.get("target"), row.get("rep")) for row in results}
-        results = [row for row in prev if (row.get("target"), row.get("rep")) not in replace] + results
-    write_json(dest, results)
-    print(f"collected {len(results)} seedgen results -> {dest}")
-    for e in seedgen_completion_errors(results, selected, reps):
+        # Keep historical rows for other targets/reps only. Completeness is
+        # decided from this round's trajectories, not from a leftover row.
+        kept = [row for row in prev if (row.get("target"), row.get("rep")) not in selected_keys]
+        merged = kept + this_round
+    else:
+        merged = this_round
+    write_json(dest, merged)
+    print(f"collected {len(this_round)} seedgen results this round ({len(merged)} in {dest})")
+    for e in errors:
         print(f"[seedgen] incomplete: {e}")
-    return results
+    return this_round
