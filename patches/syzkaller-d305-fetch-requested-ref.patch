@@ -1,6 +1,32 @@
---- a/pkg/vcs/git.go	2026-11-28 05:52:21.782433855 +0800
-+++ b/pkg/vcs/git.go	2026-11-28 05:52:21.833434062 +0800
-@@ -186,22 +186,31 @@
+diff --git a/pkg/vcs/git.go b/pkg/vcs/git.go
+index a4bc9f5..88804c7 100644
+--- a/pkg/vcs/git.go
++++ b/pkg/vcs/git.go
+@@ -13,6 +13,7 @@ import (
+ 	"net/mail"
+ 	"os"
+ 	"os/exec"
++	"path/filepath"
+ 	"regexp"
+ 	"slices"
+ 	"sort"
+@@ -160,7 +161,14 @@ func (git *gitRepo) CheckoutCommit(repo, commit string) (*Commit, error) {
+ 	if err := git.fetchRemote(repo, commit); err != nil {
+ 		return nil, err
+ 	}
+-	return git.SwitchCommit(commit)
++	c, err := git.SwitchCommit(commit)
++	if err == nil {
++		return c, nil
++	}
++	// A single-ref fetch writes objects and FETCH_HEAD but may not install a
++	// local tag or branch, so `git checkout <name>` can fail with a missing
++	// pathspec even though the object is present.
++	return git.SwitchCommit("FETCH_HEAD")
+ }
+ 
+ func (git *gitRepo) FetchTags(repo string) error {
+@@ -186,24 +194,79 @@ func (git *gitRepo) fetchRemote(repo, commit string) error {
  	repoHash := hash.String([]byte(repo))
  	// Ignore error as we can double add the same remote and that will fail.
  	git.Run("remote", "add", repoHash, repo)
@@ -39,4 +65,113 @@
 +			}
  		}
  	}
++	if err != nil {
++		return err
++	}
++	return git.installFetchedName(commit)
++}
++
++// installFetchedName makes the just-fetched commit-ish resolvable by `git checkout`.
++// `git fetch <remote> <name>` stores objects and FETCH_HEAD but does not create
++// refs/tags/<name> or a local branch, so checkout of a tag name fails with
++// "pathspec did not match" even when the annotated tag object is present.
++func (git *gitRepo) installFetchedName(commit string) error {
++	if commit == "" {
++		return nil
++	}
++	if _, err := git.Run("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{}"); err == nil {
++		return nil
++	}
++	pathOut, err := git.Run("rev-parse", "--git-path", "FETCH_HEAD")
++	if err != nil {
++		return err
++	}
++	fhPath := strings.TrimSpace(string(pathOut))
++	if !filepath.IsAbs(fhPath) {
++		fhPath = filepath.Join(git.Dir, fhPath)
++	}
++	data, err := os.ReadFile(fhPath)
++	if err != nil {
++		return err
++	}
++	line, _, _ := strings.Cut(string(data), "\n")
++	// "<sha>\t\t<desc>" or "<sha>\tnot-for-merge\t<desc>"
++	fields := strings.Split(line, "\t")
++	if len(fields) < 3 {
++		return nil
++	}
++	desc := strings.TrimSpace(fields[len(fields)-1])
++	var ref string
++	switch {
++	case strings.HasPrefix(desc, "tag "):
++		ref = "refs/tags/" + commit
++	case strings.HasPrefix(desc, "branch "):
++		ref = "refs/heads/" + commit
++	default:
++		return nil
++	}
++	_, err = git.Run("update-ref", ref, "FETCH_HEAD")
  	return err
+ }
+ 
+diff --git a/pkg/vcs/git_test.go b/pkg/vcs/git_test.go
+index 5a7bfed..b4485b8 100644
+--- a/pkg/vcs/git_test.go
++++ b/pkg/vcs/git_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"reflect"
+ 	"slices"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -470,6 +471,48 @@ func TestGitRemoteTags(t *testing.T) {
+ 	assert.Equal(t, []string{"v1.0", "v2.0"}, tags)
+ }
+ 
++func TestGitCheckoutFetchedName(t *testing.T) {
++	remoteRepoDir := osutil.SandboxTempDir(t)
++	remote := MakeTestRepo(t, remoteRepoDir)
++	remote.Git("commit", "--no-edit", "--allow-empty", "-m", "base")
++	base, err := remote.repo.Commit(HEAD)
++	require.NoError(t, err)
++	remote.Git("tag", "v-light")
++	remote.Git("tag", "-a", "v-annot", "-m", "annotated")
++	remote.Git("checkout", "-b", "feature")
++	remote.Git("commit", "--no-edit", "--allow-empty", "-m", "later")
++	feature, err := remote.repo.Commit(HEAD)
++	require.NoError(t, err)
++
++	cases := []struct {
++		name   string
++		ref    string
++		want   string
++		tagObj bool
++	}{
++		{"annotated-tag", "v-annot", base.Hash, true},
++		{"lightweight-tag", "v-light", base.Hash, false},
++		{"branch", "feature", feature.Hash, false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			local := newGitRepo(osutil.SandboxTempDir(t), nil, nil)
++			got, err := local.CheckoutCommit(remoteRepoDir, tc.ref)
++			require.NoError(t, err)
++			require.Equal(t, tc.want, got.Hash)
++			// The requested name must resolve without going through FETCH_HEAD.
++			out, err := local.Run("rev-parse", "--verify", "--end-of-options", tc.ref+"^{commit}")
++			require.NoError(t, err)
++			require.Equal(t, tc.want, strings.TrimSpace(string(out)))
++			if tc.tagObj {
++				typ, err := local.Run("cat-file", "-t", tc.ref)
++				require.NoError(t, err)
++				require.Equal(t, "tag", strings.TrimSpace(string(typ)))
++			}
++		})
++	}
++}
++
+ func TestGitFetchShortHash(t *testing.T) {
+ 	remoteRepoDir := osutil.SandboxTempDir(t)
+ 	remote := MakeTestRepo(t, remoteRepoDir)

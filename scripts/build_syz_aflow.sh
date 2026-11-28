@@ -35,34 +35,19 @@ apply_patch "$FETCH_PATCH"
 
 verify_fetch_requested_ref() {
   # The fetch patch must be in the tree; a successful go build is not enough.
-  if ! grep -q "Fetch the requested commit, tag, or branch" pkg/vcs/git.go; then
-    echo "error: pkg/vcs/git.go does not contain the requested-ref fetchRemote change" >&2
+  if ! grep -q "func (git \*gitRepo) installFetchedName" pkg/vcs/git.go; then
+    echo "error: pkg/vcs/git.go does not contain installFetchedName (single-ref fetch must install a local tag/branch)" >&2
     return 1
   fi
-  # Exercise the patched command shape: fetch a named tag, not every remote tag.
-  local tmp src dst
-  tmp=$(mktemp -d)
-  src=$tmp/src
-  dst=$tmp/dst
-  git init -q "$src"
-  git -C "$src" config user.email "build@example"
-  git -C "$src" config user.name "build"
-  git -C "$src" commit --allow-empty -qm "base"
-  git -C "$src" tag v6.1
-  git init -q "$dst"
-  git -C "$dst" remote add r "$src"
-  if ! git -C "$dst" fetch --force r v6.1; then
-    echo "error: git fetch --force <remote> v6.1 failed in the local smoke test" >&2
-    rm -rf "$tmp"
+  # FETCH_HEAD being non-empty is not enough: `git fetch <remote> <tag>`
+  # writes objects but does not create refs/tags/<name>, so checkout fails.
+  # The unit test checks CheckoutCommit of an annotated tag, a lightweight
+  # tag, and a branch, including that the name itself resolves afterwards.
+  if ! go test ./pkg/vcs/ -count=1 -timeout 120s -run 'TestGitCheckoutFetchedName'; then
+    echo "error: TestGitCheckoutFetchedName failed; named-ref checkout after single-ref fetch is not working" >&2
     return 1
   fi
-  if [ ! -s "$dst/.git/FETCH_HEAD" ]; then
-    echo "error: FETCH_HEAD empty after fetching the requested tag" >&2
-    rm -rf "$tmp"
-    return 1
-  fi
-  rm -rf "$tmp"
-  echo "fetch-refspec verified: requested tag fetch populated FETCH_HEAD" >&2
+  echo "fetch-refspec verified: CheckoutCommit resolves annotated tags, lightweight tags, and branches" >&2
 }
 verify_fetch_requested_ref
 
@@ -70,4 +55,4 @@ go test ./pkg/aflow/backend/openai/
 go build -o syz-aflow ./tools/syz-aflow
 ./syz-aflow 2>&1 | head -3 || true
 echo "built: $WT/syz-aflow"
-echo "note: 'built' means the binary compiled; fetch-refspec verification is the line above."
+echo "note: 'built' means the binary compiled; named-ref checkout verification is the line above."
